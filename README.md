@@ -8,18 +8,50 @@
 
 # Ctxra
 
-**Token FinOps, loop guard, and session handoff for coding agents — local-first, one proxy, zero cloud.**
+**See what every coding-agent session costs, cap the spend, and stop runaway loops. One small program on your own computer.**
 
-Claude Code, Cursor, Codex, and whatever agent ships next month all burn tokens in the dark: nobody sees the per-session cost until the invoice, agents silently loop on the same failing tool call, and every new session re-reads the same 40k-token context to relearn what the last one already knew. Ctxra sits in front of your model API and on your machine, and makes all three visible and controllable.
+## Measured
+
+| What | Result |
+| --- | --- |
+| Cost math against Claude Code's own numbers | 0.000% largest difference over 175 session totals |
+| Delay added per request (820 real requests replayed) | 2.10 ms p50, 5.79 ms p99 |
+| Tokens saved on those replayed sessions | None. Ctxra does not shrink requests yet; it meters, caps and stops loops |
+
+Where the money went in the same 175 sessions ($1,249 at API list prices):
+
+| Avoidable cost | Measured |
+| --- | --- |
+| Prompt cache written again after 60+ idle minutes | 59 times, $146.99, **11.8%** of the cost |
+| Identical tool results sent again in a session | **0.05%** of tool-result text |
+
+One developer's sessions on one computer, 2026-12-30, costs at API list prices. Conditions, limits and commands to repeat it: [`BENCHMARKS.md`](BENCHMARKS.md).
+
+Measure your own sessions, from a clone. It calls no API and prints totals only:
 
 ```bash
-npx ctxra proxy      # budget caps, loop guard, cache + spend metrics on 127.0.0.1:8787
-npx ctxra handoff    # ~2,000-token packet so the next agent picks up where the last one stopped
+npm install && npm run build && node benchmarks/claude-code-logs.mjs ~/.claude/projects
 ```
 
-- **No cloud, no account, no telemetry.** Everything is a local file.
-- **Provider-agnostic.** Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses shapes.
-- **Apache-2.0 core.** The proxy, FinOps engine, handoff format, and secret-masking hook are fully open. Team/enterprise control plane is a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ctxra/ctxra/main/scripts/install.sh | sh
+```
+
+macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the download's checksum and installs to `~/.local/bin`. It needs a [published release](https://github.com/ctxra/ctxra/releases); until there is one, [build from source](#other-ways-to-install).
+
+## Run
+
+```bash
+ctxra init                                            # caps and prices in .ctxra/config.json
+ctxra proxy &                                         # listens on 127.0.0.1:8787
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude       # work as usual, then: ctxra metrics
+```
+
+- **No cloud, no account, no telemetry.** Everything is a local file, and prompts are never stored.
+- **Works with agents that let you set the API address.** Tested with Claude Code 2.1.358. It speaks Anthropic Messages, OpenAI Chat Completions and OpenAI Responses.
+- **Apache-2.0 core.** Team features are a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
 
 ---
 
@@ -35,21 +67,21 @@ Three bottlenecks show up the moment a team runs more than one agent:
 
 Plus the metrics nobody measures: **prompt-cache hit ratio** and **duplicate-context ratio** — how much of the prefix you pay for was already sent in the last 30 minutes.
 
-## Install
+## Other ways to install
 
 ```bash
-# from npm (once published)
-npx ctxra init
-npx ctxra proxy
+# Homebrew: builds the main branch until the first release
+brew tap ctxra/ctxra https://github.com/ctxra/ctxra
+brew install --HEAD ctxra/ctxra/ctxra
 
-# from source today
+# From source (Rust)
 git clone https://github.com/ctxra/ctxra
+cargo install --locked --path ctxra/engine
+
+# From source (Node.js 20+, the original TypeScript version)
 cd ctxra && npm install && npm run build
-node dist/cli.js init
 node dist/cli.js proxy
 ```
-
-Requires Node.js 20+. No native modules, no database server, no build toolchain beyond TypeScript.
 
 ## 60-second tour
 
@@ -83,7 +115,7 @@ x-ctxra-reasons: daily_usd_cap
 
 ```
 ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
-│ Claude Code │   │   Cursor    │   │    Codex    │
+│ Claude Code │   │    Codex    │   │ Your agent  │
 └──────┬──────┘   └──────┬──────┘   └──────┬──────┘
        └───────────┬─────┴───────────┬─────┘
                    ▼                 ▼
@@ -164,7 +196,17 @@ ctxra handoff create|show|list|validate      handoff packets
 | `POST /v1/messages`, `/v1/chat/completions`, `/v1/responses` | Metered and guarded (JSON and SSE) |
 | anything else | Transparent passthrough (`x-ctxra: passthrough`) |
 
-Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`, `x-ctxra-request-hash`.
+Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`, `x-ctxra-request-hash`, and `x-ctxra-cache-ttl-warn` when a session continues after its prompt cache expired.
+
+### Coming back to an idle session
+
+Claude's prompt cache lives for one hour (or five minutes). Continue a large session later than that and its whole context is written to the cache again. Ctxra knows from the provider's own usage numbers what each session last had in the cache, and tells you what coming back costs:
+
+- `ctxra metrics` lists sessions whose cache expired in the last day or is about to, with the extra cost.
+- The first late request gets `x-ctxra-action: warn`, a log line and the header above. **Claude Code does not show response headers,** so look at the log or `ctxra metrics`.
+- Set `"idleGuard": { "pauseOnExpired": true }` to be asked in the agent itself: the first late request is stopped once with a message that shows the cost, and sending again continues. Nothing is dropped or rewritten.
+
+To start fresh instead, write the packet yourself with `ctxra handoff create`. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) has the simulated upper limit.
 
 ## Configuration
 
@@ -176,6 +218,7 @@ Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra
   "proxy": { "host": "127.0.0.1", "port": 8787, "upstreamUrl": "https://api.anthropic.com", "timeoutMs": 120000 },
   "budgets": { "dailyTokens": 2000000, "monthlyTokens": 40000000, "dailyUsd": 25, "monthlyUsd": 400, "warnRatio": 0.8 },
   "loopGuard": { "enabled": true, "windowSize": 64, "ttlMs": 600000, "repeatThreshold": 3, "blockThreshold": 5, "minStepChars": 24 },
+  "idleGuard": { "enabled": true, "warnAfterMinutes": 50, "minExtraUsd": 1, "pauseOnExpired": false },
   "prices": {
     "claude-sonnet-4-5": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 },
     "default": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 }
@@ -198,12 +241,13 @@ Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_POR
 ## Development
 
 ```bash
+(cd engine && cargo test)   # Rust engine
 npm install
 npm test        # build + typecheck tests + node --test (unit + proxy integration)
 npm run build   # dist/ (CLI + library)
 ```
 
-[`BENCHMARKS.md`](BENCHMARKS.md) shows what real Claude Code sessions cost, and `bench/claude-code-logs.mjs` measures your own.
+[`BENCHMARKS.md`](BENCHMARKS.md) shows what real Claude Code sessions cost, and `benchmarks/claude-code-logs.mjs` measures your own. `benchmarks/run_replay.py` replays sessions with and without the proxy.
 
 Layout: `src/core/` (config, tokens, finops, handoff, handoff-store, secret-guard), `src/proxy/server.ts`, `src/cli.ts`, `tests/`.
 
@@ -224,7 +268,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 ## Roadmap
 
-- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, handoff packets, secret-mask hook.
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret-mask hook.
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
 - **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.

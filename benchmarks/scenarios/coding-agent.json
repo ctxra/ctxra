@@ -1,0 +1,32 @@
+{
+  "name": "coding-agent",
+  "description": "Hand-written coding session. Sizes are in characters. Token usage is simulated, not measured.",
+  "model": "claude-opus-5-5",
+  "system_chars": 14000,
+  "tools_chars": 40000,
+  "steps": [
+    { "user": 400 },
+    { "tool": "Grep", "input": 80, "result": 2500, "output": 300 },
+    { "tool": "Read", "input": 60, "result": 9000, "output": 200 },
+    { "tool": "Read", "input": 60, "result": 6000, "output": 200 },
+    { "tool": "Edit", "input": 900, "result": 40, "output": 1200, "same_result": "edited" },
+    { "tool": "Edit", "input": 700, "result": 40, "output": 900, "same_result": "edited" },
+    { "tool": "Edit", "input": 500, "result": 40, "output": 700, "same_result": "edited" },
+    { "tool": "Bash", "input": 40, "result": 3000, "output": 100, "same_call": "npm test", "same_result": "1 failed" },
+    { "tool": "Edit", "input": 600, "result": 40, "output": 800, "same_result": "edited" },
+    { "tool": "Bash", "input": 40, "result": 3000, "output": 100, "same_call": "npm test", "same_result": "1 failed" },
+    { "answer": 600 },
+    { "user": 200 },
+    { "error": 529, "times": 2 },
+    { "tool": "Read", "input": 60, "result": 12000, "output": 300 },
+    { "answer": 500 },
+    { "user": 200, "same_user": true },
+    { "answer": 500 },
+    { "user": 150 },
+    { "tool": "Bash", "input": 50, "result": 800, "output": 120, "same_call": "retry deploy", "same_result": "connection refused", "times": 15 },
+    { "answer": 300 },
+    { "user": 100 },
+    { "tool": "Edit", "input": 400, "result": 40, "output": 500, "same_result": "edited" },
+    { "answer": 400 }
+  ]
+}

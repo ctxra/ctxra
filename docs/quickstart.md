@@ -5,13 +5,14 @@ Five minutes from zero to a metered, budget-capped agent session.
 ## 1. Install
 
 ```bash
-# npm (once published)
-npx ctxra init
+# one line, once a release is published
+curl -fsSL https://raw.githubusercontent.com/ctxra/ctxra/main/scripts/install.sh | sh
 
-# from source
+# from source (Rust)
 git clone https://github.com/ctxra/ctxra
-cd ctxra && npm install && npm run build
-node dist/cli.js init
+cargo install --locked --path ctxra/engine
+
+ctxra init
 ```
 
 `init` writes `.ctxra/config.json`. Commit it; it contains budgets and prices, not secrets. The ledger (`.ctxra/usage.jsonl`) and handoffs (`.ctxra/handoffs.jsonl`) stay out of git via `.gitignore`.
@@ -19,8 +20,8 @@ node dist/cli.js init
 ## 2. Start the proxy
 
 ```bash
-npx ctxra proxy
-# or: node dist/cli.js proxy --port 8787 --daily-usd 10 --warn-ratio 0.75
+ctxra proxy
+# or: ctxra proxy --port 8787 --daily-usd 10 --warn-ratio 0.75
 ```
 
 ```
@@ -30,6 +31,7 @@ ctxra proxy v0.1.0
   ledger      /repo/.ctxra/usage.jsonl
   budgets     day $25.00 / 2.00M tok · month $400.00 / 40.00M tok · warn at 80%
   loop guard  3 repeats → warn · 5 → block (window 10m)
+  idle guard  prompt cache expired and $1.00+ extra → warn
 ```
 
 ## 3. Point an agent at it
@@ -39,7 +41,7 @@ ctxra proxy v0.1.0
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 
 # OpenAI / Codex CLI / OpenAI SDK
-node dist/cli.js proxy --upstream https://api.openai.com --port 8788
+ctxra proxy --upstream https://api.openai.com --port 8788
 export OPENAI_BASE_URL=http://127.0.0.1:8788/v1
 ```
 
@@ -48,7 +50,7 @@ Auth headers pass through untouched — Ctxra never stores your key.
 ## 4. Read the numbers
 
 ```bash
-npx ctxra metrics
+ctxra metrics
 ```
 
 The layout looks like this (the numbers are made up):
@@ -78,16 +80,16 @@ Ctxra metrics · live proxy http://127.0.0.1:8787
 ## 5. Hand off to the next agent
 
 ```bash
-cp node_modules/ctxra/examples/handoff.json .   # or write your own
-npx ctxra handoff create --file handoff.json
+cp ctxra/examples/handoff.json .   # from the clone, or write your own
+ctxra handoff create --file handoff.json
 ```
 
 Output is the packet as Markdown — paste it as the first message in Cursor or Codex. It is validated (schema, entry shapes, `token_budget_exceeded`) and secrets are masked before it is stored.
 
 ```bash
-npx ctxra handoff list                 # newest first
-npx ctxra handoff show ho_20261230_ab12cd --format json
-npx ctxra handoff validate packet.json # exit 1 when invalid
+ctxra handoff list                 # newest first
+ctxra handoff show ho_20261230_ab12cd --format json
+ctxra handoff validate packet.json # exit 1 when invalid
 ```
 
 ## 6. Tune the caps
@@ -99,6 +101,9 @@ npx ctxra handoff validate packet.json # exit 1 when invalid
 | `budgets.warnRatio` | 0.8 | `warn` threshold; the request still goes through |
 | `loopGuard.repeatThreshold` / `blockThreshold` | 3 / 5 | Repeats of an identical request, or of a tool call with the same result; steps block only when repeated in a row |
 | `loopGuard.ttlMs` | 600000 | How long a repeat stays "the same loop" |
+| `idleGuard.minExtraUsd` | 1 | Say something only when continuing after the prompt cache expired costs at least this much extra |
+| `idleGuard.pauseOnExpired` | false | Stop that first late request once, with the cost in the message; sending again continues |
+| `idleGuard.warnAfterMinutes` | 50 | When `ctxra metrics` starts listing an idle session with a 1-hour cache |
 | `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
 
 Caps reset at local midnight and on the 1st of the month. If a cap is too tight during a long refactor, raise it in config rather than disabling the guard.
@@ -110,5 +115,6 @@ Caps reset at local midnight and on the 1st of the month. If a cap is too tight 
 | `EADDRINUSE` | Another proxy is on the port: `--port 8788` or stop it |
 | Everything blocks right after `init` | Caps are low for your workload — check `ctxra metrics` and raise `dailyUsd`/`dailyTokens` |
 | `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
+| `403 ctxra_paused` | You turned on `idleGuard.pauseOnExpired` and the session's prompt cache has expired. Send again to continue |
 | Costs look off | Prices are estimates by default; set your real rates under `prices`. Ledger rows with `usageEstimated: true` had no usage from the provider |
 | `502 ctxra_upstream_error` | Upstream unreachable/timeout — check `--upstream` and `proxy.timeoutMs` |

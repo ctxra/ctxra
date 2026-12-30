@@ -57,6 +57,8 @@ pub struct ProxyRequestLog {
     pub cost_usd: Option<f64>,
     pub cache_hit_ratio: Option<f64>,
     pub repeats: Option<u64>,
+    /// Estimated extra cost because the session's prompt cache had expired.
+    pub idle_extra_usd: f64,
     pub duration_ms: f64,
     pub blocked_by: Option<Vec<String>>,
 }
@@ -105,6 +107,9 @@ pub fn format_log_event(event: &ProxyLogEvent) -> String {
             }
             if let Some(ratio) = r.cache_hit_ratio {
                 parts.push(format!("cache={:.0}%", ratio * 100.0));
+            }
+            if r.idle_extra_usd > 0.0 {
+                parts.push(format!("cache-expired=+${:.2}", r.idle_extra_usd));
             }
             if let Some(repeats) = r.repeats {
                 if repeats > 1 {
@@ -613,6 +618,28 @@ pub fn render_prometheus(snap: &FinOpsSnapshot) -> String {
         "counter",
         &[(None, snap.loops.blocked as f64)],
     );
+    let idle = snap.idle.clone().unwrap_or_default();
+    family(
+        &mut lines,
+        "ctxra_cache_expired_warned_total",
+        "Requests that continued a session after its prompt cache expired.",
+        "counter",
+        &[(None, idle.warned as f64)],
+    );
+    family(
+        &mut lines,
+        "ctxra_cache_expired_paused_total",
+        "Requests paused once because the prompt cache had expired.",
+        "counter",
+        &[(None, idle.paused as f64)],
+    );
+    family(
+        &mut lines,
+        "ctxra_cache_expired_extra_usd_total",
+        "Estimated extra USD for writing expired context to the cache again.",
+        "counter",
+        &[(None, idle.extra_usd)],
+    );
     family(
         &mut lines,
         "ctxra_budget_ratio",
@@ -807,6 +834,19 @@ fn action_headers(decision: &PreflightResult) -> Vec<(String, String)> {
                 .join(","),
         ));
     }
+    let idle = &decision.idle;
+    if idle.extra_usd > 0.0 {
+        headers.push((
+            "x-ctxra-cache-ttl-warn".to_string(),
+            format!(
+                "expired; idle-minutes={}; ttl-minutes={}; tokens={}; extra-usd={:.2}",
+                idle.idle_ms / 60_000,
+                idle.ttl_ms / 60_000,
+                idle.tokens,
+                idle.extra_usd
+            ),
+        ));
+    }
     headers
 }
 
@@ -872,36 +912,64 @@ async fn handle_metered(
     );
 
     if decision.action == Action::Block {
-        state.engine.record(
-            &decision,
-            RecordOptions {
-                outcome: RecordOutcome::Blocked,
-                http_status: Some(429),
-                ..Default::default()
-            },
-        );
         let blocking: Vec<&DecisionReason> = decision
             .reasons
             .iter()
             .filter(|reason| reason.action == Action::Block)
             .collect();
         let blocked_by: Vec<String> = blocking.iter().map(|reason| reason.code.clone()).collect();
+        // Agents retry a 429 on their own, which would skip past the pause before the user sees it.
+        let paused = blocked_by.iter().all(|code| code == "cache_expired");
+        let status = if paused {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        state.engine.record(
+            &decision,
+            RecordOptions {
+                outcome: RecordOutcome::Blocked,
+                http_status: Some(status.as_u16()),
+                ..Default::default()
+            },
+        );
         log_request(
             &state,
             ProxyRequestLog {
                 method: parts.method.to_string(),
                 path: path.clone(),
-                status: 429,
+                status: status.as_u16(),
                 action: Action::Block,
                 model: Some(decision.features.model.clone()),
                 tokens: Some(0.0),
                 cost_usd: Some(0.0),
                 cache_hit_ratio: None,
                 repeats: Some(decision.loop_check.repeats),
+                idle_extra_usd: decision.idle.extra_usd,
                 duration_ms: ((state.now)() - started) as f64,
                 blocked_by: Some(blocked_by.clone()),
             },
         );
+
+        let mut extra = Map::new();
+        extra.insert(
+            "reasons".to_string(),
+            serde_json::to_value(&decision.reasons).unwrap_or(Value::Null),
+        );
+        if paused {
+            let message = format!(
+                "Ctxra paused this request once: {}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff create). Asking this session to write the packet costs the same as continuing.",
+                blocking[0].message
+            );
+            let body = error_body("ctxra_paused", &message, Some(extra));
+            let mut headers = action_headers(&decision);
+            headers.push(("x-should-retry".to_string(), "false".to_string()));
+            let headers: Vec<(&str, String)> = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.clone()))
+                .collect();
+            return json_response(status, &body, &headers, false);
+        }
 
         let is_loop = blocked_by.iter().any(|code| code.starts_with("loop_"));
         let message = format!(
@@ -911,11 +979,6 @@ async fn handle_metered(
                 .map(|reason| reason.message.clone())
                 .collect::<Vec<_>>()
                 .join("; ")
-        );
-        let mut extra = Map::new();
-        extra.insert(
-            "reasons".to_string(),
-            serde_json::to_value(&decision.reasons).unwrap_or(Value::Null),
         );
         let body = error_body("ctxra_blocked", &message, Some(extra));
         let headers: Vec<(&str, String)> = vec![
@@ -935,7 +998,7 @@ async fn handle_metered(
             ),
             ("retry-after", if is_loop { "10" } else { "60" }.to_string()),
         ];
-        return json_response(StatusCode::TOO_MANY_REQUESTS, &body, &headers, false);
+        return json_response(status, &body, &headers, false);
     }
 
     forward_metered(state, parts, raw, path, query, decision, started).await
@@ -1159,6 +1222,7 @@ async fn forward_metered(
             cost_usd: Some(rec.cost_usd),
             cache_hit_ratio: rec.cache_hit_ratio,
             repeats: Some(decision.loop_check.repeats),
+            idle_extra_usd: decision.idle.extra_usd,
             duration_ms: ((state.now)() - started) as f64,
             blocked_by: None,
         },
@@ -1236,6 +1300,7 @@ impl SseStream {
                 cost_usd: Some(rec.cost_usd),
                 cache_hit_ratio: rec.cache_hit_ratio,
                 repeats: Some(self.decision.loop_check.repeats),
+                idle_extra_usd: self.decision.idle.extra_usd,
                 duration_ms: ((self.state.now)() - self.started) as f64,
                 blocked_by: None,
             },
@@ -1593,6 +1658,7 @@ mod tests {
             cost_usd: Some(0.0123),
             cache_hit_ratio: Some(0.769),
             repeats: Some(2),
+            idle_extra_usd: 0.0,
             duration_ms: 12.4,
             blocked_by: None,
         });

@@ -59,6 +59,8 @@ export interface ProxyRequestLog {
   costUsd?: number;
   cacheHitRatio?: number | null;
   repeats?: number;
+  /** Estimated extra cost because the session's prompt cache had expired. */
+  idleExtraUsd?: number;
   durationMs: number;
   blockedBy?: string[];
 }
@@ -82,6 +84,7 @@ export function formatLogEvent(event: ProxyLogEvent): string {
   if (event.cacheHitRatio !== undefined && event.cacheHitRatio !== null) {
     parts.push(`cache=${(event.cacheHitRatio * 100).toFixed(0)}%`);
   }
+  if (event.idleExtraUsd !== undefined && event.idleExtraUsd > 0) parts.push(`cache-expired=+$${event.idleExtraUsd.toFixed(2)}`);
   if (event.repeats !== undefined && event.repeats > 1) parts.push(`repeats=${event.repeats}`);
   parts.push(`${Math.round(event.durationMs)}ms`);
   if (event.blockedBy && event.blockedBy.length > 0) parts.push(`blocked=${event.blockedBy.join(',')}`);
@@ -386,6 +389,9 @@ export function renderPrometheus(snap: FinOpsSnapshot): string {
   family('ctxra_loops_detected_total', 'Loop-guard hits (warn + block).', 'counter', [{ value: snap.loops.detected }]);
   family('ctxra_loops_warned_total', 'Loop-guard warnings.', 'counter', [{ value: snap.loops.warned }]);
   family('ctxra_loops_blocked_total', 'Loop-guard blocks.', 'counter', [{ value: snap.loops.blocked }]);
+  family('ctxra_cache_expired_warned_total', 'Requests that continued a session after its prompt cache expired.', 'counter', [{ value: snap.idle.warned }]);
+  family('ctxra_cache_expired_paused_total', 'Requests paused once because the prompt cache had expired.', 'counter', [{ value: snap.idle.paused }]);
+  family('ctxra_cache_expired_extra_usd_total', 'Estimated extra USD for writing expired context to the cache again.', 'counter', [{ value: snap.idle.extraUsd }]);
   family('ctxra_budget_ratio', 'Current usage as a fraction of each cap (1 = cap reached).', 'gauge', [
     { labels: { window: 'daily_tokens' }, value: snap.budget.ratios.dailyTokens },
     { labels: { window: 'monthly_tokens' }, value: snap.budget.ratios.monthlyTokens },
@@ -580,27 +586,39 @@ async function handleMetered(
   const decision = ctx.engine.preflight(body, callerOf(req.headers));
 
   if (decision.action === 'block') {
-    ctx.engine.record(decision, { outcome: 'blocked', httpStatus: 429 });
     const blocking = decision.reasons.filter((reason) => reason.action === 'block');
     const blockedBy = blocking.map((reason) => reason.code);
+    // Agents retry a 429 on their own, which would skip past the pause before the user sees it.
+    const paused = blockedBy.every((code) => code === 'cache_expired');
+    const status = paused ? 403 : 429;
+    ctx.engine.record(decision, { outcome: 'blocked', httpStatus: status });
     ctx.logger({
       type: 'request',
       method: req.method ?? 'POST',
       path: parsed.pathname,
-      status: 429,
+      status,
       action: 'block',
       model: decision.features.model,
       tokens: 0,
       costUsd: 0,
       cacheHitRatio: null,
       repeats: decision.loop.repeats,
+      idleExtraUsd: decision.idle.extraUsd,
       durationMs: ctx.now() - started,
       blockedBy,
     });
 
     const isLoop = blockedBy.some((code) => code.startsWith('loop_'));
+    if (paused) {
+      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff create). Asking this session to write the packet costs the same as continuing.`;
+      sendJson(res, status, errorBody('ctxra_paused', message, { reasons: decision.reasons }), {
+        ...actionHeadersOf(decision),
+        'x-should-retry': 'false',
+      });
+      return;
+    }
     const message = `Ctxra blocked this request: ${blocking.map((reason) => reason.message).join('; ')}. Adjust budgets or loopGuard in .ctxra/config.json, or wait for the cap to reset.`;
-    sendJson(res, 429, errorBody('ctxra_blocked', message, { reasons: decision.reasons }), {
+    sendJson(res, status, errorBody('ctxra_blocked', message, { reasons: decision.reasons }), {
       'x-ctxra-action': 'block',
       'x-ctxra-reasons': decision.reasons.map((reason) => reason.code).join(','),
       'x-ctxra-request-hash': shortHash(decision.features.requestHash),
@@ -610,6 +628,22 @@ async function handleMetered(
   }
 
   await forwardMetered(req, res, parsed, raw, decision, ctx, started);
+}
+
+function actionHeadersOf(decision: PreflightResult): Record<string, string> {
+  const headers: Record<string, string> = {
+    'x-ctxra-action': decision.action,
+    'x-ctxra-request-hash': shortHash(decision.features.requestHash),
+    'x-ctxra-est-input-tokens': String(decision.features.promptTokens),
+  };
+  if (decision.reasons.length > 0) headers['x-ctxra-reasons'] = decision.reasons.map((reason) => reason.code).join(',');
+  const { idle } = decision;
+  if (idle.extraUsd > 0) {
+    const minutes = (ms: number): number => Math.floor(ms / 60_000);
+    headers['x-ctxra-cache-ttl-warn'] =
+      `expired; idle-minutes=${minutes(idle.idleMs)}; ttl-minutes=${minutes(idle.ttlMs)}; tokens=${idle.tokens}; extra-usd=${idle.extraUsd.toFixed(2)}`;
+  }
+  return headers;
 }
 
 function forwardMetered(
@@ -625,14 +659,7 @@ function forwardMetered(
   const transport = target.protocol === 'https:' ? https : http;
   const headers = forwardableRequestHeaders(req, raw.length);
 
-  const actionHeaders: Record<string, string> = {
-    'x-ctxra-action': decision.action,
-    'x-ctxra-request-hash': shortHash(decision.features.requestHash),
-    'x-ctxra-est-input-tokens': String(decision.features.promptTokens),
-  };
-  if (decision.reasons.length > 0) {
-    actionHeaders['x-ctxra-reasons'] = decision.reasons.map((reason) => reason.code).join(',');
-  }
+  const actionHeaders = actionHeadersOf(decision);
 
   return new Promise<void>((resolve) => {
     let settled = false;
@@ -663,6 +690,7 @@ function forwardMetered(
           costUsd: rec.costUsd,
           cacheHitRatio: rec.cacheHitRatio,
           repeats: decision.loop.repeats,
+          idleExtraUsd: decision.idle.extraUsd,
           durationMs: ctx.now() - started,
         });
       };
@@ -732,6 +760,7 @@ function forwardMetered(
           costUsd: rec.costUsd,
           cacheHitRatio: rec.cacheHitRatio,
           repeats: decision.loop.repeats,
+          idleExtraUsd: decision.idle.extraUsd,
           durationMs: ctx.now() - started,
         });
         outHeaders['content-length'] = String(buf.length);

@@ -64,109 +64,109 @@ impl CliIo {
 
 pub fn help_text() -> String {
     format!(
-        "Ctxra v{CTXRA_VERSION} — token FinOps, loop guard, and session handoff for coding agents\n\
-\n\
-USAGE\n\
-  ctxra <command> [options]\n\
-\n\
-COMMANDS\n\
-  init       Create .ctxra/config.json with default budgets, loop guard, and pricing\n\
-  proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)\n\
-  metrics    Show spend, prompt-cache rate, loop stats, and budget status\n\
-  handoff    Create and inspect ~2,000-token handoff packets between agents\n\
-\n\
-GLOBAL OPTIONS\n\
-  -h, --help       Show this help\n\
-  -v, --version    Print the version\n\
-\n\
+        "Ctxra v{CTXRA_VERSION} — token FinOps, loop guard, and session handoff for coding agents
+
+USAGE
+  ctxra <command> [options]
+
+COMMANDS
+  init       Create .ctxra/config.json with default budgets, loop guard, and pricing
+  proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
+  metrics    Show spend, prompt-cache rate, loop stats, and budget status
+  handoff    Create and inspect ~2,000-token handoff packets between agents
+
+GLOBAL OPTIONS
+  -h, --help       Show this help
+  -v, --version    Print the version
+
 Run `ctxra <command> --help` for command-specific options.\n"
     )
 }
 
 pub fn handoff_help() -> String {
     format!(
-        "Usage: ctxra handoff <create|show|list|validate> [options]\n\
-\n\
-Create a ~2,000-token handoff packet so the next agent (Claude Code → Cursor → Codex)\n\
-starts with the goal, decisions, failed attempts, and next steps instead of re-reading\n\
-the whole session.\n\
-\n\
-  ctxra handoff create --file handoff.json [--from claude-code] [--to cursor]\n\
-      Build, validate, redact secrets, and save a packet from a JSON input file.\n\
-      Input fields: goal (required), touchedFiles, decisions, failedAttempts,\n\
-      nextSteps, openQuestions, from, to, project, tokenBudget (number or {{ limit }}).\n\
-\n\
-  ctxra handoff create --goal \"Ship the proxy\" [--from codex --to claude-code]\n\
-      Quick packet with only a goal.\n\
-\n\
-  ctxra handoff show [id] [--format md|json] [--out <file>]\n\
-      Print a saved packet (default: the latest).\n\
-\n\
-  ctxra handoff list [--limit 20] [--json]\n\
-      List saved packets, newest first.\n\
-\n\
-  ctxra handoff validate <file> [--json]\n\
-      Validate a packet JSON file without saving it.\n\
-\n\
-Options\n\
-  --data-dir <dir>       Where handoffs.jsonl lives (default: config dataDir, \".ctxra\")\n\
-  --config <path>        Config file (default: .ctxra/config.json)\n\
-  --limit <tokens>       Token budget for the packet (default: {DEFAULT_HANDOFF_TOKEN_BUDGET})\n\
-  --allow-over-budget    Save even if the packet exceeds its token budget\n\
-  --no-redact            Do not mask secrets found in packet text\n\
+        "Usage: ctxra handoff <create|show|list|validate> [options]
+
+Create a ~2,000-token handoff packet so the next agent (Claude Code → Cursor → Codex)
+starts with the goal, decisions, failed attempts, and next steps instead of re-reading
+the whole session.
+
+  ctxra handoff create --file handoff.json [--from claude-code] [--to cursor]
+      Build, validate, redact secrets, and save a packet from a JSON input file.
+      Input fields: goal (required), touchedFiles, decisions, failedAttempts,
+      nextSteps, openQuestions, from, to, project, tokenBudget (number or {{ limit }}).
+
+  ctxra handoff create --goal \"Ship the proxy\" [--from codex --to claude-code]
+      Quick packet with only a goal.
+
+  ctxra handoff show [id] [--format md|json] [--out <file>]
+      Print a saved packet (default: the latest).
+
+  ctxra handoff list [--limit 20] [--json]
+      List saved packets, newest first.
+
+  ctxra handoff validate <file> [--json]
+      Validate a packet JSON file without saving it.
+
+Options
+  --data-dir <dir>       Where handoffs.jsonl lives (default: config dataDir, \".ctxra\")
+  --config <path>        Config file (default: .ctxra/config.json)
+  --limit <tokens>       Token budget for the packet (default: {DEFAULT_HANDOFF_TOKEN_BUDGET})
+  --allow-over-budget    Save even if the packet exceeds its token budget
+  --no-redact            Do not mask secrets found in packet text
   -h, --help             Show this help\n"
     )
 }
 
 fn proxy_usage() -> String {
-    "Usage: ctxra proxy [options]\n\
-\n\
-Options:\n\
-  --port <n>            Listen port (default 8787)\n\
-  --host <addr>         Bind address (default 127.0.0.1)\n\
-  --upstream <url>      Upstream API base URL (default https://api.anthropic.com)\n\
-  --data-dir <dir>      Where usage.jsonl lives (default .ctxra)\n\
-  --config <path>       Config file (default .ctxra/config.json)\n\
-  --daily-usd <n>       Override daily USD cap\n\
-  --monthly-usd <n>     Override monthly USD cap\n\
-  --daily-tokens <n>    Override daily token cap\n\
-  --monthly-tokens <n>  Override monthly token cap\n\
-  --warn-ratio <0-1>    Warn threshold as a fraction of each cap (default 0.8)\n\
-  --quiet               Do not log requests\n\
+    "Usage: ctxra proxy [options]
+
+Options:
+  --port <n>            Listen port (default 8787)
+  --host <addr>         Bind address (default 127.0.0.1)
+  --upstream <url>      Upstream API base URL (default https://api.anthropic.com)
+  --data-dir <dir>      Where usage.jsonl lives (default .ctxra)
+  --config <path>       Config file (default .ctxra/config.json)
+  --daily-usd <n>       Override daily USD cap
+  --monthly-usd <n>     Override monthly USD cap
+  --daily-tokens <n>    Override daily token cap
+  --monthly-tokens <n>  Override monthly token cap
+  --warn-ratio <0-1>    Warn threshold as a fraction of each cap (default 0.8)
+  --quiet               Do not log requests
   -h, --help            Show this help\n"
         .to_string()
 }
 
 fn metrics_usage() -> String {
-    "Usage: ctxra metrics [options]\n\
-\n\
-Options:\n\
-  --url <url>         Running proxy URL (default: http://<proxy.host>:<proxy.port>)\n\
-  --json              Print the raw snapshot JSON\n\
-  --prometheus        Print Prometheus text exposition\n\
-  --timeout <ms>      How long to wait for the live proxy (default 1500)\n\
-  --config <path>     Config file (default .ctxra/config.json)\n\
-  --data-dir <dir>    Ledger directory for the offline fallback (default .ctxra)\n\
+    "Usage: ctxra metrics [options]
+
+Options:
+  --url <url>         Running proxy URL (default: http://<proxy.host>:<proxy.port>)
+  --json              Print the raw snapshot JSON
+  --prometheus        Print Prometheus text exposition
+  --timeout <ms>      How long to wait for the live proxy (default 1500)
+  --config <path>     Config file (default .ctxra/config.json)
+  --data-dir <dir>    Ledger directory for the offline fallback (default .ctxra)
   -h, --help          Show this help\n"
         .to_string()
 }
 
 fn handoff_create_usage() -> String {
     format!(
-        "Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]\n\
-\n\
-Options:\n\
-  --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)\n\
-  --goal <text>        Quick goal without an input file\n\
-  --from <agent>       Sending agent (default: claude-code, or \"from\" in the input)\n\
-  --to <agent>         Receiving agent\n\
-  --project <name>     Project label\n\
-  --limit <tokens>     Token budget (default {DEFAULT_HANDOFF_TOKEN_BUDGET})\n\
-  --format <md|json>   Output format (default md)\n\
-  --allow-over-budget  Save even when the packet exceeds its token budget\n\
-  --no-redact          Do not mask secrets in packet text\n\
-  --data-dir <dir>     Where handoffs.jsonl lives (default .ctxra)\n\
-  --config <path>      Config file (default .ctxra/config.json)\n\
+        "Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
+
+Options:
+  --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)
+  --goal <text>        Quick goal without an input file
+  --from <agent>       Sending agent (default: claude-code, or \"from\" in the input)
+  --to <agent>         Receiving agent
+  --project <name>     Project label
+  --limit <tokens>     Token budget (default {DEFAULT_HANDOFF_TOKEN_BUDGET})
+  --format <md|json>   Output format (default md)
+  --allow-over-budget  Save even when the packet exceeds its token budget
+  --no-redact          Do not mask secrets in packet text
+  --data-dir <dir>     Where handoffs.jsonl lives (default .ctxra)
+  --config <path>      Config file (default .ctxra/config.json)
   -h, --help           Show this help\n"
     )
 }
@@ -611,6 +611,20 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
     } else {
         "  loop guard  disabled".to_string()
     };
+    let idle_guard = &config.idle_guard;
+    let idle_line = if idle_guard.enabled {
+        format!(
+            "  idle guard  prompt cache expired and {}+ extra → {}",
+            fmt_usd(idle_guard.min_extra_usd),
+            if idle_guard.pause_on_expired {
+                "pause once"
+            } else {
+                "warn"
+            }
+        )
+    } else {
+        "  idle guard  disabled".to_string()
+    };
     io.out(
         &[
             format!("ctxra proxy v{CTXRA_VERSION}"),
@@ -626,6 +640,7 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
                 (budgets.warn_ratio * 100.0).round() as i64
             ),
             loop_line,
+            idle_line,
             String::new(),
             "Point your agent at the proxy:".to_string(),
             format!("  export ANTHROPIC_BASE_URL={}", running.url),
@@ -745,6 +760,35 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
         "  Loop guard    {} detected · {} warned · {} blocked",
         snap.loops.detected, snap.loops.warned, snap.loops.blocked
     ));
+    if let Some(idle) = &snap.idle {
+        lines.push(format!(
+            "  Idle cache    {} continued after expiry (about {} extra) · {} paused",
+            idle.warned,
+            fmt_usd(idle.extra_usd),
+            idle.paused
+        ));
+        for s in idle.sessions.iter().take(MAX_SESSIONS_SHOWN) {
+            let (state, later) = if s.expires_in_minutes > 0 {
+                let state = format!("cache expires in {} min", s.expires_in_minutes);
+                (state, "later ")
+            } else {
+                ("cache expired".to_string(), "")
+            };
+            lines.push(format!(
+                "    {} {} · continuing {}costs about {} extra",
+                pad_end(&s.session_id, 36),
+                state,
+                later,
+                fmt_usd(s.extra_usd)
+            ));
+        }
+        if !idle.sessions.is_empty() {
+            lines.push(
+                "    → start a new session from a handoff packet instead: ctxra handoff create"
+                    .to_string(),
+            );
+        }
+    }
     lines.push(String::new());
 
     let mut models: Vec<(&String, &crate::finops::ModelUsage)> = snap.by_model.iter().collect();
@@ -1495,7 +1539,7 @@ mod tests {
 
         let (code, out, _) = cli(&dir, &[]).await;
         assert_eq!(code, 0);
-        assert!(out.contains("ctxra <command>"));
+        assert!(out.contains("\n  ctxra <command> [options]\n"), "{out}");
         assert!(out.contains("handoff"));
 
         let (code, _, err) = cli(&dir, &["frobnicate"]).await;

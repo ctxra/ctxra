@@ -4,7 +4,7 @@
 // totals only: no prompt, file name, path or session id leaves this script.
 //
 //   npm run build
-//   node bench/claude-code-logs.mjs [--until 2026-12-30T00:00:00Z] [--json] ~/.claude/projects/<folder>...
+//   node benchmarks/claude-code-logs.mjs [--until 2026-12-30T00:00:00Z] [--json] ~/.claude/projects/<folder>...
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -15,6 +15,8 @@ const OVERSIZED_CHARS = [8_000, 20_000];
 const MIN_DUPLICATE_CHARS = 200;
 const CACHE_TTL_MS = 60 * 60_000; // the longest prompt-cache lifetime
 const MIN_REWRITE_TOKENS = 2_000; // smaller gaps are ordinary cache-block rounding
+const HANDOFF_MIN_USD = 1; // the simulation hands off only when coming back costs at least this much extra
+const PACKET_TOKENS = 2_000; // the handoff packet limit
 const KINDS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 
 const { values, positionals } = parseArgs({
@@ -23,7 +25,7 @@ const { values, positionals } = parseArgs({
 });
 const until = values.until === undefined ? Number.POSITIVE_INFINITY : Date.parse(values.until);
 if (positionals.length === 0 || Number.isNaN(until)) {
-  console.error('Usage: node bench/claude-code-logs.mjs [--until <ISO time>] [--json] <log folder>...');
+  console.error('Usage: node benchmarks/claude-code-logs.mjs [--until <ISO time>] [--json] <log folder>...');
   process.exit(1);
 }
 
@@ -124,11 +126,12 @@ async function readLog(file) {
   }
 }
 
+const NO_TOKENS = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheCreation1hTokens: 0 };
 const promptOf = (u) => u.inputTokens + u.cacheReadTokens + u.cacheCreationTokens;
 
-/** What it cost to write context into the cache again because the session sat idle longer than the cache lives. */
+/** Every time a session sat idle longer than the cache lives and wrote its context into the cache again. */
 function idleRewrites() {
-  const found = { times: 0, tokens: 0, extraUsd: 0 };
+  const found = [];
   for (const timeline of timelines) {
     let previous = null;
     for (const { id, copied, compacted } of timeline) {
@@ -140,19 +143,79 @@ function idleRewrites() {
         const tokens = Math.min(u.cacheCreationTokens, Math.max(0, previous.prompt - u.cacheReadTokens));
         if (tokens >= MIN_REWRITE_TOKENS) {
           const { price } = resolvePrice(config, model);
-          const none = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
           const written1h = (tokens * u.cacheCreation1hTokens) / u.cacheCreationTokens;
-          found.times += 1;
-          found.tokens += tokens;
-          found.extraUsd +=
-            computeCostUsd(price, { ...none, cacheCreationTokens: tokens, cacheCreation1hTokens: written1h }) -
-            computeCostUsd(price, { ...none, cacheReadTokens: tokens });
+          const rewriteUsd = computeCostUsd(price, { ...NO_TOKENS, cacheCreationTokens: tokens, cacheCreation1hTokens: written1h });
+          found.push({
+            tokens,
+            price,
+            previousPrompt: previous.prompt,
+            idleMinutes: (at - previous.at) / 60_000,
+            rewriteUsd,
+            extraUsd: rewriteUsd - computeCostUsd(price, { ...NO_TOKENS, cacheReadTokens: tokens }),
+          });
         }
       }
       previous = { at, prompt: promptOf(u) };
     }
   }
   return found;
+}
+
+const sumOf = (rows, value) => rows.reduce((sum, row) => sum + value(row), 0);
+const medianOf = (numbers) => [...numbers].sort((a, b) => a - b)[Math.floor(numbers.length / 2)] ?? 0;
+
+/** How many tokens a new session of this user sends with its first request: system prompt, tools and project files. */
+function freshSessionTokens() {
+  const first = [];
+  for (const timeline of timelines) {
+    const response = responses.get(timeline.find((event) => event.id !== undefined && !event.copied)?.id);
+    if (response && !response.subagent) first.push(promptOf(normalizeUsage(response.usage)));
+  }
+  return medianOf(first);
+}
+
+/**
+ * What starting a new session from a handoff packet would have cost at the expensive
+ * returns, next to writing the old context again. Not counted: files the new session
+ * has to read again (makes the saving smaller) and its cheaper later requests (larger).
+ */
+function handoffSimulation(rewrites) {
+  const rows = rewrites.filter((row) => row.extraUsd >= HANDOFF_MIN_USD);
+  const fresh = freshSessionTokens();
+  const write = (row, tokens) => computeCostUsd(row.price, { ...NO_TOKENS, cacheCreationTokens: tokens, cacheCreation1hTokens: tokens });
+  const start = (row) => write(row, fresh + PACKET_TOKENS);
+  const packet = (row) => computeCostUsd(row.price, { ...NO_TOKENS, outputTokens: PACKET_TOKENS });
+  const keepGoingUsd = sumOf(rows, (row) => row.rewriteUsd);
+  const option = (cost) => ({ costUsd: sumOf(rows, cost), savesAtMostUsd: keepGoingUsd - sumOf(rows, cost) });
+  return {
+    minUsd: HANDOFF_MIN_USD,
+    packetTokens: PACKET_TOKENS,
+    freshSessionTokens: fresh,
+    times: rows.length,
+    extraUsd: sumOf(rows, (row) => row.extraUsd),
+    keepGoingUsd,
+    // The model reads the still-cached context once and writes the packet.
+    byModelBeforeExpiry: option((row) => computeCostUsd(row.price, { ...NO_TOKENS, cacheReadTokens: row.previousPrompt }) + packet(row) + start(row)),
+    // Asking the model after the cache is gone pays for the rewrite first.
+    byModelAfterExpiry: option((row) => row.rewriteUsd + packet(row) + start(row)),
+    withoutModelAfterExpiry: option(start),
+  };
+}
+
+/** Requests that came back while a warning before the 60-minute expiry could still help. */
+function returnsBetween(fromMinutes, toMinutes) {
+  let times = 0;
+  for (const timeline of timelines) {
+    let previous = null;
+    for (const { id, copied } of timeline) {
+      if (id === undefined) continue;
+      const { at } = responses.get(id);
+      const idle = previous === null ? 0 : (at - previous) / 60_000;
+      if (!copied && idle > fromMinutes && idle <= toMinutes) times += 1;
+      previous = at;
+    }
+  }
+  return times;
 }
 
 /**
@@ -215,6 +278,7 @@ function checkPrices() {
 
 const files = positionals.flatMap(logFiles).sort();
 for (const file of files) await readLog(file);
+const rewrites = idleRewrites();
 
 const report = {
   conditions: { logFiles: files.length, sessions: 0, responses: 0, firstDay: null, lastDay: null, responsesPerSession: { median: 0, max: 0 } },
@@ -225,7 +289,14 @@ const report = {
   cacheHitRatio: 0,
   cacheWrite1hShare: 0,
   toolResults: {},
-  idleRewrites: idleRewrites(),
+  idleRewrites: {
+    times: rewrites.length,
+    tokens: sumOf(rewrites, (row) => row.tokens),
+    extraUsd: sumOf(rewrites, (row) => row.extraUsd),
+    medianIdleMinutes: medianOf(rewrites.map((row) => row.idleMinutes)),
+    returnsAfter50To60Minutes: returnsBetween(50, 60),
+  },
+  handoffSimulation: handoffSimulation(rewrites),
   priceCheck: checkPrices(),
 };
 const perSession = new Map();
@@ -235,16 +306,15 @@ let last = -Infinity;
 for (const { model, usage, at, session, subagent } of responses.values()) {
   const u = normalizeUsage(usage);
   const { price, estimated } = resolvePrice(config, model);
-  const none = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheCreation1hTokens: 0 };
   const total = computeCostUsd(price, u);
   // Rates depend on the prompt size, so split by kind with the rates this whole request got.
   const prompt = promptOf(u);
   const flat = price.longContext && prompt > price.longContext.overPromptTokens ? price.longContext : { ...price, longContext: undefined };
   const parts = {
-    input: computeCostUsd(flat, { ...none, inputTokens: u.inputTokens }),
-    output: computeCostUsd(flat, { ...none, outputTokens: u.outputTokens }),
-    cacheRead: computeCostUsd(flat, { ...none, cacheReadTokens: u.cacheReadTokens }),
-    cacheWrite: computeCostUsd(flat, { ...none, cacheCreationTokens: u.cacheCreationTokens, cacheCreation1hTokens: u.cacheCreation1hTokens }),
+    input: computeCostUsd(flat, { ...NO_TOKENS, inputTokens: u.inputTokens }),
+    output: computeCostUsd(flat, { ...NO_TOKENS, outputTokens: u.outputTokens }),
+    cacheRead: computeCostUsd(flat, { ...NO_TOKENS, cacheReadTokens: u.cacheReadTokens }),
+    cacheWrite: computeCostUsd(flat, { ...NO_TOKENS, cacheCreationTokens: u.cacheCreationTokens, cacheCreation1hTokens: u.cacheCreation1hTokens }),
   };
   report.tokens.input += u.inputTokens;
   report.tokens.output += u.outputTokens;
@@ -271,7 +341,7 @@ Object.assign(report.conditions, {
   responses: responses.size,
   firstDay: new Date(first).toISOString().slice(0, 10),
   lastDay: new Date(last).toISOString().slice(0, 10),
-  responsesPerSession: { median: counts[Math.floor(counts.length / 2)], max: counts.at(-1) },
+  responsesPerSession: { median: medianOf(counts), max: counts.at(-1) },
 });
 const { input, cacheRead, cacheWrite } = report.tokens;
 report.cacheHitRatio = cacheRead / Math.max(1, input + cacheRead + cacheWrite);
@@ -294,6 +364,9 @@ if (values.json) {
   const pct = (value, digits = 1) => `${(value * 100).toFixed(digits)}%`;
   const c = report.conditions;
   const table = (head, rows) => [`| ${head.join(' | ')} |`, `|${' --- |'.repeat(head.length)}`, ...rows.map((r) => `| ${r.join(' | ')} |`), ''].join('\n');
+  const h = report.handoffSimulation;
+  const against = ({ savesAtMostUsd: saved }) =>
+    saved < 0 ? `loses ${usd(-saved)}` : `saves at most ${usd(saved)} (${pct(saved / report.costUsd.total)} of all cost)`;
   const label = { input: 'Uncached input', output: 'Output', cacheRead: 'Cache read', cacheWrite: 'Cache write' };
   console.log(
     [
@@ -328,6 +401,8 @@ if (values.json) {
             'Context written to the cache again after 60+ idle minutes',
             `${n(report.idleRewrites.times)} times, ${usd(report.idleRewrites.extraUsd)} more than reading it (${pct(report.idleRewrites.extraUsd / report.costUsd.total)})`,
           ],
+          ['Idle time before those rewrites', `median ${n(report.idleRewrites.medianIdleMinutes)} minutes`],
+          ['Requests that came back after 50 to 60 idle minutes', n(report.idleRewrites.returnsAfter50To60Minutes)],
           ['Tool results', `${n(tools.results)} (${n(tools.chars)} characters of text)`],
           ['Identical tool results sent again in the same session', pct(report.toolResults.resentIdenticalShare, 2)],
           ...OVERSIZED_CHARS.map((limit) => [`Tool-result text beyond ${n(limit)} characters per result`,
@@ -342,6 +417,16 @@ if (values.json) {
           ],
         ],
       ),
+      table(
+        [`Simulated handoff at the ${n(h.times)} returns that cost $${h.minUsd}+ extra`, 'Cost', 'Against continuing'],
+        [
+          ['Continue the old session (what happened)', usd(h.keepGoingUsd), ''],
+          ['Handoff written by the model before the cache expired', usd(h.byModelBeforeExpiry.costUsd), against(h.byModelBeforeExpiry)],
+          ['Handoff written without a model after coming back', usd(h.withoutModelAfterExpiry.costUsd), against(h.withoutModelAfterExpiry)],
+          ['Handoff written by the model after coming back', usd(h.byModelAfterExpiry.costUsd), against(h.byModelAfterExpiry)],
+        ],
+      ),
+      `Assumed: a ${n(h.packetTokens)}-token packet and a new session that starts with ${n(h.freshSessionTokens)} tokens (the median in these logs). Files the new session reads again are not counted.\n`,
     ].join('\n'),
   );
 }

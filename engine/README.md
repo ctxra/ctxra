@@ -22,7 +22,7 @@ cargo build --release
 Requires a stable Rust toolchain (edition 2021) and a C compiler/linker for `ring`'s
 assembly (any ordinary `cc` works; in a bare container `zig cc` can be used as the linker).
 
-Tested with `rustc` stable on `x86_64-unknown-linux-gnu`. The release profile uses thin LTO,
+Releases are built for `aarch64-apple-darwin`, `x86_64-apple-darwin` and `x86_64-unknown-linux-gnu`. The release profile uses thin LTO,
 one codegen unit, symbol stripping, and `panic = "abort"`.
 
 ## Run
@@ -77,6 +77,8 @@ Response headers: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens
 `x-ctxra-request-hash`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`,
 `x-ctxra-budget-action`; blocks add `retry-after` (`10` for loop blocks, `60` for caps) and
 return `429` with `error.type = "ctxra_blocked"` without ever calling upstream.
+A request that continues a session after its prompt cache expired gets `x-ctxra-cache-ttl-warn`; with
+`idleGuard.pauseOnExpired` it is stopped once with `403`, `error.type = "ctxra_paused"` and `x-should-retry: false`.
 
 ## Layout
 
@@ -155,7 +157,7 @@ same host for a side-by-side comparison; the Rust numbers above stand on their o
 
 | | TypeScript v0.1 | Rust engine |
 | --- | --- | --- |
-| Distribution | `npx ctxra` or Node 20+ project | one ~7 MiB static-ish binary, no runtime to install |
+| Distribution | Node 20+ project (not on npm yet) | one ~7 MiB static-ish binary, no runtime to install |
 | Cold start | Node process boot before the first line runs | ~1 ms per CLI invocation |
 | Proxy hot path | V8 + `node:http` | `tokio` + `hyper`/`axum`, no GC pauses, backpressure-aware streaming |
 | Concurrency | single event loop | multi-thread runtime; SSE fan-out and concurrent agents scale across cores |
