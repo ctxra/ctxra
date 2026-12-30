@@ -275,7 +275,7 @@ Layout: `src/core/` (config, tokens, finops, handoff, handoff-store, secret-guar
 | --- | --- | --- |
 | Local proxy, budget caps, loop guard, cache/duplication metrics | ✅ | ✅ |
 | Handoff packets + JSONL store | ✅ | ✅ |
-| Basic regex secret masking | ✅ | ✅ |
+| Basic regex secret masking and request check | ✅ | ✅ |
 | `PolicyGate` / `SecretGuard` interfaces | ✅ | ✅ |
 | Multi-user team sync, shared dashboards | — | ✅ |
 | RBAC, default-deny tool gates, per-agent quotas | — | ✅ |
@@ -286,7 +286,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 ## Roadmap
 
-- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret guard.
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret guard. See [`CHANGELOG.md`](CHANGELOG.md).
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
 - **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.
