@@ -29,8 +29,8 @@ Three bottlenecks show up the moment a team runs more than one agent:
 
 | Problem | What it costs | What Ctxra does |
 | --- | --- | --- |
-| Invisible spend per session/agent/model | Surprise invoices, no chargeback, no idea which prompt is expensive | Per-request token + USD metering against a configurable price table, with daily/monthly caps that **warn** and then **block** |
-| Runaway loops | An agent retries the same tool call 40 times at full context cost | Hash-based loop guard on the whole request **and** on the last step/tool call |
+| Invisible spend per model | Surprise invoices, no chargeback, no idea which prompt is expensive | Per-request token + USD metering against a configurable price table, with daily/monthly caps that **warn** and then **block** |
+| Runaway loops | An agent retries the same tool call 40 times at full context cost | Loop guard that blocks the same request, or the same tool call with the same result, repeated in a row |
 | Cold-start re-explaining | Every handoff burns tokens and a human's patience | A standard ~2,000-token handoff packet (`goal`, `touchedFiles`, `decisions`, `failedAttempts`, `nextSteps`) validated before it is handed over |
 
 Plus the metrics nobody measures: **prompt-cache hit ratio** and **duplicate-context ratio** — how much of the prefix you pay for was already sent in the last 30 minutes.
@@ -91,8 +91,8 @@ x-ctxra-reasons: daily_usd_cap
          │   ctxra proxy  (127.0.0.1:8787)   │
          │  A  FinOps: tokens, USD, cache,   │
          │     duplicate context, loop guard │
-         │  B  Secret guard hook (redact)    │
-         │  C  Handoff packets (JSONL)       │
+         │                                   │
+         │                                   │
          └───────────────┬───────────────────┘
                          ▼
               api.anthropic.com · api.openai.com · any
@@ -107,14 +107,14 @@ Everything Ctxra decides is a pure function of the request body, the config, and
 
 | Signal | How it is computed |
 | --- | --- |
-| Prompt/output tokens | Provider-reported usage when available; otherwise a deterministic estimate (≈4 ASCII chars/token, 1 token per CJK character) |
+| Prompt/output tokens | Provider-reported usage when available; otherwise a deterministic estimate (≈4 ASCII chars/token, 1 token per CJK character), marked `usageEstimated` in the ledger. Interrupted streams are charged for what was already produced |
 | Cost | Configurable price table (`prices` in config), longest-prefix match on the model id, `default` row for unknown models — every number is labelled an estimate |
-| Budget verdict | `allow` → `warn` at `warnRatio` of any cap → `block` above any cap. Caps: daily/monthly tokens and USD, resetting at local midnight / month start |
-| Loop detection | Rolling window (default 64 requests / 10 min). Same full request ≥3× → warn, ≥5× → block; same last step (tool call) ≥3× → warn |
+| Budget verdict | `allow` → `warn` at `warnRatio` of any cap → `block` above any cap. Caps: daily/monthly tokens and USD, resetting at local midnight / month start. Cache reads count toward the USD caps only, not the token caps |
+| Loop detection | Rolling window (default 64 requests / 10 min). Same full request ≥3× → warn, ≥5× → block. Same tool call **with the same result** ≥3× → warn, ≥5× in a row → block. Repeating a call between other work (re-running tests after each edit) only warns |
 | Prompt-cache rate | Provider-reported `cache_read / (input + cache_read + cache_creation)` when the API reports it; otherwise an estimate from prefixes resent within 30 minutes |
 | Duplicate context | Prefix tokens (system + tools + all messages except the last) that were already seen in the last 30 minutes — i.e. context you paid for twice |
 
-The ledger is append-only JSONL: `ts, model, outcome, tokens, costUsd, cacheHitRatio, loopAction, prefixHash, requestHash`. No prompt text, no completions, no API keys.
+The ledger is append-only JSONL: token counts, cost, outcome, `usageEstimated`, budget and loop verdicts, and hashes of the request and its prefix. No prompt text, no completions, no API keys.
 
 ### B — Secret guard (`src/core/secret-guard.ts`)
 
@@ -184,7 +184,7 @@ Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra
 
 Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_PORT`, `CTXRA_UPSTREAM_URL`, `CTXRA_DAILY_USD`, `CTXRA_MONTHLY_USD`, `CTXRA_DAILY_TOKENS`, `CTXRA_MONTHLY_TOKENS`, `CTXRA_WARN_RATIO`, `CTXRA_DATA_DIR`) < CLI flags.
 
-**Prices are estimates.** They are shipped to make the numbers useful on day one, not to be authoritative — override them for your contract, and treat the ledger as a budget signal, not an invoice.
+**Prices are estimates.** They are shipped to make the numbers useful on day one, not to be authoritative — override them for your contract, and treat the ledger as a budget signal, not an invoice. The Claude and OpenAI rows are the published standard rates of 2026-12-30. A row can add `longContext` (`overPromptTokens` plus the same four rates) for models that charge more for large prompts; set it to `null` to use one flat price.
 
 ## Security & privacy
 
@@ -198,7 +198,7 @@ Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_POR
 
 ```bash
 npm install
-npm test        # build + typecheck tests + node --test (85 tests: unit + proxy integration)
+npm test        # build + typecheck tests + node --test (unit + proxy integration)
 npm run build   # dist/ (CLI + library)
 ```
 
@@ -221,7 +221,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 ## Roadmap
 
-- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, handoff packets, secret-mask hook, CI.
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, handoff packets, secret-mask hook.
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
 - **v0.3** — per-agent and per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.
