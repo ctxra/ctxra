@@ -94,6 +94,7 @@ engine/
     finops.rs         loop guard, budget verdicts, cache/duplication metrics, JSONL ledger
     handoff.rs        handoff/v1 schema, create/validate, Markdown/JSON rendering
     handoff_store.rs  append-only handoffs.jsonl store
+    request_guard.rs  credential check of every request (off / warn / block) and its audit log
     secret_guard.rs   11 regex credential families, redact/restore, deep JSON masking
     proxy.rs          axum router, metered forwarding, SSE metering, Prometheus
     cli.rs            clap CLI (init, proxy, metrics, handoff …)
@@ -178,7 +179,7 @@ TypeScript proxy keep working unchanged.
   rendered without `.0` like `JSON.stringify`.
 - **Day / month caps** reset at local midnight / local month start (`chrono::Local`), as
   in the TypeScript build.
-- **Secret guard** uses `fancy-regex` for the JavaScript-style patterns; the URL rule
+- **Secret guard** uses the `regex` crate, whose search time grows linearly with the text; the URL rule
   consumes the trailing `@` instead of using a lookahead, which yields the same matches
   and the same replacement text.
 - **The ledger never stores prompt or response text** — only hashes, token counts, costs,

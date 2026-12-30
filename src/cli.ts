@@ -341,6 +341,7 @@ Options:
       config.idleGuard.enabled
         ? `  idle guard  prompt cache expired and ${fmtUsd(config.idleGuard.minExtraUsd)}+ extra → ${config.idleGuard.pauseOnExpired ? 'pause once' : 'warn'}`
         : '  idle guard  disabled',
+      `  secrets     ${config.secretGuard.mode === 'off' ? 'not checked' : `${config.secretGuard.mode} when a request contains a credential`}`,
       '',
       'Point your agent at the proxy:',
       `  export ANTHROPIC_BASE_URL=${running.url}`,

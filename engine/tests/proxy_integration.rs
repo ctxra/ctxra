@@ -819,6 +819,134 @@ async fn idle_guard_pauses_once_with_a_status_agents_do_not_retry() {
     upstream.handle.abort();
 }
 
+fn fake_key() -> String {
+    ["sk", "ant", "api03", &"A1b2C3d4".repeat(4)].join("-")
+}
+
+#[tokio::test]
+async fn secret_guard_modes_on_every_path_that_carries_a_conversation() {
+    let key = fake_key();
+    let text = format!("deploy with {key}");
+    let chat = json!({"model": "gpt-6", "messages": [{"role": "user", "content": text}]});
+    let bodies = [
+        ("/v1/messages", message_body(&text)),
+        ("/v1/chat/completions", chat),
+        ("/v1/responses", json!({"model": "gpt-6", "input": text})),
+        // Not metered, but it carries the whole conversation.
+        ("/v1/messages/count_tokens", message_body(&text)),
+    ];
+    for mode in ["off", "warn", "block"] {
+        let h = start_harness(json!({"secretGuard": {"mode": mode}}), false, None).await;
+        let blocked = mode == "block";
+        for (path, body) in &bodies {
+            let before = h.upstream.hits.lock().unwrap().len();
+            let response = post(&h.proxy.url, path, body).await;
+            let sent = h.upstream.hits.lock().unwrap().len() - before;
+            assert_eq!(sent, if blocked { 0 } else { 1 }, "{mode} {path}");
+            assert_eq!(response.status() == 403, blocked, "{mode} {path}");
+            let header = response.headers().get("x-ctxra-secret-guard").cloned();
+            if mode == "off" {
+                assert!(header.is_none());
+            } else {
+                assert_eq!(
+                    header.unwrap(),
+                    format!("{mode}; count=1; rules=anthropic_key").as_str()
+                );
+            }
+            if !blocked {
+                let hits = h.upstream.hits.lock().unwrap();
+                assert!(
+                    hits.last().unwrap().body.contains(&key),
+                    "forwarded unchanged"
+                );
+                continue;
+            }
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            let text = response.text().await.unwrap();
+            for part in ["ctxra_secret_blocked", "Anthropic API key", "/rewind"] {
+                assert!(text.contains(part), "{text}");
+            }
+            assert!(!text.contains(&key));
+        }
+        assert_eq!(
+            metrics_json(&h.proxy.url).await["secretGuard"],
+            json!({
+                "mode": mode,
+                "warned": if mode == "warn" { 4 } else { 0 },
+                "blocked": if blocked { 4 } else { 0 },
+            })
+        );
+        assert_eq!(
+            h.data_dir.join(".ctxra/security-audit.jsonl").exists(),
+            mode != "off"
+        );
+    }
+}
+
+#[tokio::test]
+async fn secret_guard_audit_log_names_the_rule_once_per_session_and_never_holds_the_secret() {
+    let h = start_harness(json!({"secretGuard": {"mode": "block"}}), false, None).await;
+    let dir = &h.data_dir.join(".ctxra");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("secret-guard.salt"), "a".repeat(64)).unwrap();
+    let text = format!("PORT=1\nDB_PASSWORD=hunter2hunter2\nkey {}", fake_key());
+    for session in ["s1", "s1", "s2"] {
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/messages", h.proxy.url))
+            .header("content-type", "application/json")
+            .header("x-claude-code-session-id", session)
+            .body(message_body(&text).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    let log = std::fs::read_to_string(dir.join("security-audit.jsonl")).unwrap();
+    assert!(!log.contains("hunter2") && !log.contains("sk-ant"), "{log}");
+    let rows: Vec<Value> = log
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            assert!(row
+                .as_object_mut()
+                .unwrap()
+                .remove("ts")
+                .unwrap()
+                .is_string());
+            row
+        })
+        .collect();
+    let row = |rule: &str, hash: &str, session: &str| json!({"action": "block", "rule": rule, "hash": hash, "sessionId": session});
+    assert_eq!(
+        rows,
+        [
+            row("env_assignment", "731577ca", "s1"),
+            row("anthropic_key", "1e774eb6", "s1"),
+            row("env_assignment", "731577ca", "s2"),
+            row("anthropic_key", "1e774eb6", "s2"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn secret_guard_block_mode_only_warns_about_loose_rules_and_ignores_masked_values() {
+    let h = start_harness(json!({"secretGuard": {"mode": "block"}}), false, None).await;
+    let warned = post(
+        &h.proxy.url,
+        "/v1/messages",
+        &message_body("API_TOKEN=change-me"),
+    )
+    .await;
+    assert_eq!(
+        warned.headers()["x-ctxra-secret-guard"],
+        "warn; count=1; rules=env_assignment"
+    );
+    let text = "API_TOKEN=[CTXRA_SECRET_1]\nDB_PASSWORD=\"[CTXRA_SECRET_2]\"";
+    let masked = post(&h.proxy.url, "/v1/messages", &message_body(text)).await;
+    assert!(!masked.headers().contains_key("x-ctxra-secret-guard"));
+    assert_eq!(h.upstream.hits.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn get_passthrough_forwards_non_metered_paths_transparently() {
     let h = start_harness(json!({}), false, None).await;

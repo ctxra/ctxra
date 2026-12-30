@@ -106,6 +106,9 @@ export const DEFAULT_PATTERNS: readonly SecretPattern[] = [
   },
 ];
 
+/** A value that was already masked, for example in a pasted handoff packet. */
+export const isPlaceholder = (value: string): boolean => value.replace(/^["']/, '').startsWith(PLACEHOLDER_PREFIX);
+
 function maskPreview(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length <= 8) return `${trimmed.slice(0, 1)}…(${value.length} chars)`;

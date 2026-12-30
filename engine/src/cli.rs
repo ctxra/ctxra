@@ -1,6 +1,7 @@
 //! `clap`-based CLI: `init`, `proxy`, `metrics`, `handoff create|auto|show|list|validate`.
 
 use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
+use crate::config::SecretGuardMode;
 use crate::config::{
     default_config, default_config_path, load_config, CtxraConfig, LoadConfigOptions, LoadedConfig,
     CTXRA_VERSION,
@@ -658,6 +659,13 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
     } else {
         "  idle guard  disabled".to_string()
     };
+    let secret_line = match config.secret_guard.mode {
+        SecretGuardMode::Off => "  secrets     not checked".to_string(),
+        mode => format!(
+            "  secrets     {} when a request contains a credential",
+            mode.as_str()
+        ),
+    };
     io.out(
         &[
             format!("ctxra proxy v{CTXRA_VERSION}"),
@@ -674,6 +682,7 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
             ),
             loop_line,
             idle_line,
+            secret_line,
             String::new(),
             "Point your agent at the proxy:".to_string(),
             format!("  export ANTHROPIC_BASE_URL={}", running.url),

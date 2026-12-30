@@ -151,7 +151,23 @@ The ledger is append-only JSONL: token counts, cost, outcome, `usageEstimated`, 
 
 ### B — Secret guard (`src/core/secret-guard.ts`)
 
-v0.1 ships the open-source hook, not the enterprise engine: `scan` / `redact` / `restore` over a default pattern set (Anthropic, OpenAI, GitHub, AWS, Google, Slack tokens, JWTs, Bearer headers, PEM private keys, `.env` values, URL-embedded passwords). Handoff packets are redacted before they are written to disk. The Scale plan swaps the implementation behind the same interface (entropy scoring, org policies, managed vault).
+The proxy can check every request for credentials before it leaves your computer. It is **off by default**; turn it on in `.ctxra/config.json`:
+
+```json
+{ "secretGuard": { "mode": "warn" } }
+```
+
+| Mode | What happens when a request contains a credential |
+| --- | --- |
+| `off` | Nothing is checked |
+| `warn` | The request goes through unchanged. The answer carries `x-ctxra-secret-guard`, and the proxy log names the rule |
+| `block` | A request with a clearly recognizable key (Anthropic, OpenAI, GitHub, AWS, Google, Slack, PEM private key) gets a `403` and never reaches the provider. Looser rules (JWT, Bearer, `.env` values, passwords in URLs) also match harmless text, so they only warn |
+
+- **A blocked conversation stays blocked,** because agents send the whole conversation with every request. Go back to before the secret with `/rewind`, or start a new session.
+- **The audit log never holds the secret.** `.ctxra/security-audit.jsonl` gets the time, action, rule, session id and an 8-digit hash, once per session. The hash is mixed with a random value kept in `.ctxra/secret-guard.salt`, so a short password cannot be guessed from it.
+- **Not found:** personal data such as emails and phone numbers, secrets in an unknown format, a password that is only recognizable by its JSON key (`{"password": "..."}`), and text inside images or encoded files. The guard lowers the risk; it does not replace keeping secrets out of the project.
+
+The same rules mask handoff packets. The open-source module offers `scan` / `redact` / `restore` over a default pattern set (Anthropic, OpenAI, GitHub, AWS, Google, Slack tokens, JWTs, Bearer headers, PEM private keys, `.env` values, URL-embedded passwords). Handoff packets are redacted before they are written to disk. The Scale plan swaps the implementation behind the same interface (entropy scoring, org policies, managed vault).
 
 ### C — Handoff packets (`src/core/handoff.ts`)
 
@@ -220,6 +236,7 @@ To start fresh instead, draft the packet with `ctxra handoff auto` in the projec
   "budgets": { "dailyTokens": 2000000, "monthlyTokens": 40000000, "dailyUsd": 25, "monthlyUsd": 400, "warnRatio": 0.8 },
   "loopGuard": { "enabled": true, "windowSize": 64, "ttlMs": 600000, "repeatThreshold": 3, "blockThreshold": 5, "minStepChars": 24 },
   "idleGuard": { "enabled": true, "warnAfterMinutes": 50, "minExtraUsd": 1, "pauseOnExpired": false },
+  "secretGuard": { "mode": "off" },
   "prices": {
     "claude-sonnet-4-5": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 },
     "default": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 }
@@ -269,7 +286,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 ## Roadmap
 
-- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret-mask hook.
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret guard.
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
 - **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.
