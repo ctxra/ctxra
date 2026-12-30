@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { runCli, type CliIO } from '../src/cli.js';
+
+interface Captured {
+  code: number;
+  out: string;
+  err: string;
+}
+
+async function cli(cwd: string, ...args: string[]): Promise<Captured> {
+  let out = '';
+  let err = '';
+  const io: Partial<CliIO> = {
+    cwd,
+    stdout: (text) => {
+      out += text;
+    },
+    stderr: (text) => {
+      err += text;
+    },
+    now: () => Date.parse('2026-12-30T01:00:00.000Z'),
+  };
+  const code = await runCli(args, io);
+  return { code, out, err };
+}
+
+function tempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-cli-'));
+}
+
+test('version and help', async () => {
+  const dir = tempDir();
+  const version = await cli(dir, '--version');
+  assert.equal(version.code, 0);
+  assert.equal(version.out.trim(), '0.1.0');
+
+  const help = await cli(dir);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /ctxra <command>/);
+  assert.match(help.out, /handoff/);
+
+  const unknown = await cli(dir, 'frobnicate');
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.err, /Unknown command/);
+});
+
+test('init: writes a default config and refuses to overwrite without --force', async () => {
+  const dir = tempDir();
+  const first = await cli(dir, 'init');
+  assert.equal(first.code, 0);
+  assert.match(first.out, /Created \.ctxra\/config\.json/);
+  assert.match(first.out, /ctxra proxy/);
+
+  const configPath = path.join(dir, '.ctxra', 'config.json');
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, any>;
+  assert.equal(config.proxy.port, 8787);
+  assert.ok(config.budgets.dailyUsd > 0);
+  assert.ok(config.prices.default);
+
+  const second = await cli(dir, 'init');
+  assert.equal(second.code, 1);
+  assert.match(second.err, /already exists/);
+
+  const forced = await cli(dir, 'init', '--force');
+  assert.equal(forced.code, 0);
+});
+
+test('init: reports a broken config file instead of crashing', async () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, '.ctxra'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.ctxra', 'config.json'), '{ broken');
+  const result = await cli(dir, 'metrics');
+  assert.equal(result.code, 1);
+  assert.match(result.err, /Config error/);
+});
+
+test('metrics: falls back to the local ledger when no proxy is running', async () => {
+  const dir = tempDir();
+  const result = await cli(dir, 'metrics', '--url', 'http://127.0.0.1:1', '--timeout', '200');
+  assert.equal(result.code, 0);
+  assert.match(result.out, /local ledger/);
+  assert.match(result.out, /Requests\s+0 total/);
+  assert.match(result.out, /Budget\s+allow/);
+  assert.match(result.out, /Pricing/);
+});
+
+test('metrics: --json prints a machine-readable snapshot', async () => {
+  const dir = tempDir();
+  const result = await cli(dir, 'metrics', '--json', '--url', 'http://127.0.0.1:1', '--timeout', '200');
+  assert.equal(result.code, 0);
+  const parsed = JSON.parse(result.out) as Record<string, any>;
+  assert.equal(parsed.source, 'ledger');
+  assert.equal(parsed.service, 'ctxra');
+  assert.equal(parsed.budget.action, 'allow');
+});
+
+test('metrics: --prometheus prints exposition text', async () => {
+  const dir = tempDir();
+  const result = await cli(dir, 'metrics', '--prometheus', '--url', 'http://127.0.0.1:1', '--timeout', '200');
+  assert.equal(result.code, 0);
+  assert.match(result.out, /# TYPE ctxra_requests_total counter/);
+});
+
+test('handoff create → list → show → validate round-trip', async () => {
+  const dir = tempDir();
+  const inputPath = path.join(dir, 'handoff.json');
+  fs.writeFileSync(
+    inputPath,
+    JSON.stringify({
+      from: 'claude-code',
+      to: 'cursor',
+      goal: 'Finish the proxy budget caps and hand off to Cursor.',
+      touchedFiles: [{ path: 'src/proxy/server.ts', change: 'added block path' }],
+      decisions: [{ decision: 'meter at the proxy', rationale: 'works for every agent' }],
+      failedAttempts: [{ attempt: 'sqlite', error: 'native build issues', lesson: 'use JSONL' }],
+      nextSteps: [{ step: 'wire ANTHROPIC_BASE_URL', priority: 'high' }],
+    }),
+  );
+
+  const created = await cli(dir, 'handoff', 'create', '--file', 'handoff.json', '--format', 'json');
+  assert.equal(created.code, 0, created.err);
+  const packet = JSON.parse(created.out) as Record<string, any>;
+  assert.equal(packet.from, 'claude-code');
+  assert.equal(packet.to, 'cursor');
+  assert.ok(packet.id.startsWith('ho_'));
+  assert.ok(packet.tokenBudget.used > 0 && packet.tokenBudget.used <= 2000);
+  assert.match(created.err, /saved ho_/);
+
+  const storePath = path.join(dir, '.ctxra', 'handoffs.jsonl');
+  assert.equal(fs.existsSync(storePath), true);
+
+  const listed = await cli(dir, 'handoff', 'list');
+  assert.equal(listed.code, 0);
+  assert.match(listed.out, new RegExp(packet.id));
+
+  const listedJson = await cli(dir, 'handoff', 'list', '--json');
+  const listParsed = JSON.parse(listedJson.out) as Array<Record<string, any>>;
+  assert.equal(listParsed.length, 1);
+  assert.equal(listParsed[0]?.id, packet.id);
+
+  const shown = await cli(dir, 'handoff', 'show');
+  assert.equal(shown.code, 0);
+  assert.match(shown.out, /## Goal/);
+  assert.match(shown.out, /Finish the proxy budget caps/);
+
+  const shownJson = await cli(dir, 'handoff', 'show', packet.id, '--format', 'json');
+  assert.equal((JSON.parse(shownJson.out) as Record<string, any>).id, packet.id);
+
+  const validateFile = path.join(dir, 'packet.json');
+  fs.writeFileSync(validateFile, shownJson.out);
+  const validated = await cli(dir, 'handoff', 'validate', 'packet.json');
+  assert.equal(validated.code, 0);
+  assert.match(validated.out, /valid/);
+
+  const outPath = path.join(dir, 'out', 'packet.md');
+  const written = await cli(dir, 'handoff', 'show', '--out', outPath);
+  assert.equal(written.code, 0);
+  assert.ok(fs.readFileSync(outPath, 'utf8').includes('## Next steps'));
+});
+
+test('handoff create --goal: quick packet and secret masking', async () => {
+  const dir = tempDir();
+  const created = await cli(
+    dir,
+    'handoff',
+    'create',
+    '--goal',
+    'Rotate the leaked key ghp_16CharactersLongToken1234567890abcd before the demo',
+  );
+  assert.equal(created.code, 0, created.err);
+  assert.match(created.err, /masked 1 potential secret \(github_token\)/);
+  assert.equal(created.out.includes('ghp_16CharactersLongToken1234567890abcd'), false);
+  assert.match(created.out, /\[CTXRA_SECRET_1\]/);
+
+  const stored = fs.readFileSync(path.join(dir, '.ctxra', 'handoffs.jsonl'), 'utf8');
+  assert.equal(stored.includes('ghp_16CharactersLongToken1234567890abcd'), false);
+});
+
+test('handoff create: rejects a packet over budget unless allowed', async () => {
+  const dir = tempDir();
+  const inputPath = path.join(dir, 'big.json');
+  fs.writeFileSync(
+    inputPath,
+    JSON.stringify({
+      goal: 'A very long goal that will not fit in a small budget. '.repeat(20),
+      nextSteps: [{ step: 'do the thing' }],
+    }),
+  );
+
+  const rejected = await cli(dir, 'handoff', 'create', '--file', 'big.json', '--limit', '40');
+  assert.equal(rejected.code, 1);
+  assert.match(rejected.err, /token_budget_exceeded/);
+  assert.equal(fs.existsSync(path.join(dir, '.ctxra', 'handoffs.jsonl')), false);
+
+  const allowed = await cli(dir, 'handoff', 'create', '--file', 'big.json', '--limit', '40', '--allow-over-budget');
+  assert.equal(allowed.code, 0, allowed.err);
+  assert.match(allowed.err, /warning: over budget/);
+});
+
+test('handoff: missing input, bad json, and unknown packets exit non-zero', async () => {
+  const dir = tempDir();
+  const noInput = await cli(dir, 'handoff', 'create');
+  assert.equal(noInput.code, 1);
+  assert.match(noInput.err, /--file <handoff.json> or --goal/);
+
+  fs.writeFileSync(path.join(dir, 'bad.json'), '{ nope');
+  const badJson = await cli(dir, 'handoff', 'create', '--file', 'bad.json');
+  assert.equal(badJson.code, 1);
+  assert.match(badJson.err, /Invalid JSON/);
+
+  fs.writeFileSync(path.join(dir, 'nogoal.json'), JSON.stringify({ touchedFiles: [] }));
+  const noGoal = await cli(dir, 'handoff', 'create', '--file', 'nogoal.json');
+  assert.equal(noGoal.code, 1);
+  assert.match(noGoal.err, /goal/);
+
+  const noPacket = await cli(dir, 'handoff', 'show');
+  assert.equal(noPacket.code, 1);
+  assert.match(noPacket.err, /No handoff packets yet/);
+
+  const missing = await cli(dir, 'handoff', 'show', 'ho_missing');
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /ho_missing/);
+
+  const validateMissing = await cli(dir, 'handoff', 'validate', 'nothing.json');
+  assert.equal(validateMissing.code, 1);
+  assert.match(validateMissing.err, /Cannot read/);
+});
+
+test('handoff validate: reports an invalid packet with reasons', async () => {
+  const dir = tempDir();
+  fs.writeFileSync(path.join(dir, 'broken.json'), JSON.stringify({ version: 1, id: 'x', goal: '' }));
+  const result = await cli(dir, 'handoff', 'validate', 'broken.json');
+  assert.equal(result.code, 1);
+  assert.match(result.err, /invalid/);
+  assert.match(result.err, /goal/);
+
+  const asJson = await cli(dir, 'handoff', 'validate', 'broken.json', '--json');
+  assert.equal(asJson.code, 1);
+  const parsed = JSON.parse(asJson.out) as Record<string, any>;
+  assert.equal(parsed.valid, false);
+  assert.ok(parsed.errors.length > 0);
+});
+
+test('handoff: --data-dir and --config are honored', async () => {
+  const dir = tempDir();
+  const dataDir = path.join(dir, 'custom-data');
+  const created = await cli(dir, 'handoff', 'create', '--goal', 'use a custom data dir', '--data-dir', dataDir);
+  assert.equal(created.code, 0, created.err);
+  assert.equal(fs.existsSync(path.join(dataDir, 'handoffs.jsonl')), true);
+
+  const listed = await cli(dir, 'handoff', 'list', '--data-dir', dataDir);
+  assert.equal(listed.code, 0);
+  assert.match(listed.out, /use a custom data dir/);
+});

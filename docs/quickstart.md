@@ -1,0 +1,109 @@
+# Quickstart
+
+Five minutes from zero to a metered, budget-capped agent session.
+
+## 1. Install
+
+```bash
+# npm (once published)
+npx ctxra init
+
+# from source
+git clone https://github.com/RosieOh/ctxra
+cd ctxra && npm install && npm run build
+node dist/cli.js init
+```
+
+`init` writes `.ctxra/config.json`. Commit it; it contains budgets and prices, not secrets. The ledger (`.ctxra/usage.jsonl`) and handoffs (`.ctxra/handoffs.jsonl`) stay out of git via `.gitignore`.
+
+## 2. Start the proxy
+
+```bash
+npx ctxra proxy
+# or: node dist/cli.js proxy --port 8787 --daily-usd 10 --warn-ratio 0.75
+```
+
+```
+ctxra proxy v0.1.0
+  listening   http://127.0.0.1:8787
+  upstream    https://api.anthropic.com
+  ledger      /repo/.ctxra/usage.jsonl
+  budgets     day $25.00 / 2.00M tok · month $400.00 / 40.00M tok · warn at 80%
+  loop guard  3 repeats → warn · 5 → block (window 10m)
+```
+
+## 3. Point an agent at it
+
+```bash
+# Claude Code / Anthropic SDK
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+
+# OpenAI / Codex CLI / OpenAI SDK
+node dist/cli.js proxy --upstream https://api.openai.com --port 8788
+export OPENAI_BASE_URL=http://127.0.0.1:8788/v1
+```
+
+Auth headers pass through untouched — Ctxra never stores your key.
+
+## 4. Read the numbers
+
+```bash
+npx ctxra metrics
+```
+
+```
+Ctxra metrics · live proxy http://127.0.0.1:8787
+
+  Requests      12 total · 11 completed · 1 blocked · 2 warned · 0 errors
+  Tokens        184.3k (input 61.2k · output 8.4k · cache read 114.7k · cache write 0)
+  Spend (est.)  $0.93
+
+  Budget        warn — approaching a cap
+    day   2026-12-30   $0.93 / $25.00 (3.7%) · 184.3k / 2.00M tok (9.2%)
+    month 2026-12   $12.40 / $400.00 (3.1%) · 3.10M / 40.00M tok (7.8%)
+    · warn: daily token budget at 81% (1.62M / 2.00M)
+
+  Cache         reported 65.2% (read 114.7k · write 0) · estimated 41.0% from repeated prefixes
+  Duplication   22.1k prefix tokens resent in 3 request(s) (12.0% of 184.3k prefix tokens)
+  Loop guard    2 detected · 1 warned · 1 blocked
+```
+
+`--json` for scripts, `--prometheus` for scraping. While the proxy is not running, `ctxra metrics` reads the local ledger instead.
+
+## 5. Hand off to the next agent
+
+```bash
+cp node_modules/ctxra/examples/handoff.json .   # or write your own
+npx ctxra handoff create --file handoff.json
+```
+
+Output is the packet as Markdown — paste it as the first message in Cursor or Codex. It is validated (schema, entry shapes, `token_budget_exceeded`) and secrets are masked before it is stored.
+
+```bash
+npx ctxra handoff list                 # newest first
+npx ctxra handoff show ho_20261230_ab12cd --format json
+npx ctxra handoff validate packet.json # exit 1 when invalid
+```
+
+## 6. Tune the caps
+
+| Knob | Default | Effect |
+| --- | --- | --- |
+| `budgets.dailyUsd` / `monthlyUsd` | 25 / 400 | `block` when the projected prompt cost pushes past the cap |
+| `budgets.dailyTokens` / `monthlyTokens` | 2M / 40M | Same, in tokens |
+| `budgets.warnRatio` | 0.8 | `warn` threshold; the request still goes through |
+| `loopGuard.repeatThreshold` / `blockThreshold` | 3 / 5 | Identical request or tool call repeats |
+| `loopGuard.ttlMs` | 600000 | How long a repeat stays "the same loop" |
+| `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
+
+Caps reset at local midnight and on the 1st of the month. If a cap is too tight during a long refactor, raise it in config rather than disabling the guard.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| `EADDRINUSE` | Another proxy is on the port: `--port 8788` or stop it |
+| Everything blocks right after `init` | Caps are low for your workload — check `ctxra metrics` and raise `dailyUsd`/`dailyTokens` |
+| `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
+| Costs look off | Prices are estimates by default; set your real rates under `prices` |
+| `502 ctxra_upstream_error` | Upstream unreachable/timeout — check `--upstream` and `proxy.timeoutMs` |

@@ -1,0 +1,381 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { defaultConfig, mergeConfig, type CtxraConfig } from '../src/core/config.js';
+import { FinOpsEngine } from '../src/core/finops.js';
+import {
+  extractSseUsage,
+  renderPrometheus,
+  startProxyServer,
+  type ProxyLogEvent,
+  type RunningProxy,
+} from '../src/proxy/server.js';
+
+interface FakeUpstream {
+  url: string;
+  hits: Array<{ method: string; path: string; body: string; headers: http.IncomingHttpHeaders }>;
+  close(): Promise<void>;
+}
+
+const servers: Array<() => Promise<void>> = [];
+
+after(async () => {
+  for (const close of servers.reverse()) await close();
+});
+
+async function fakeUpstream(options: { stream?: boolean; usage?: Record<string, unknown> } = {}): Promise<FakeUpstream> {
+  const hits: FakeUpstream['hits'] = [];
+  const usage = options.usage ?? { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 4000, cache_creation_input_tokens: 0 };
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      hits.push({ method: req.method ?? 'GET', path: req.url ?? '/', body: Buffer.concat(chunks).toString('utf8'), headers: req.headers });
+
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        const payload = Buffer.from(JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }), 'utf8');
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(payload.length) });
+        res.end(payload);
+        return;
+      }
+
+      if (options.stream === true) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        res.write(
+          `event: message_start\ndata: ${JSON.stringify({
+            type: 'message_start',
+            message: { id: 'msg_1', usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0 } },
+          })}\n\n`,
+        );
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', delta: { text: 'hello' } })}\n\n`);
+        res.write(
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 50 } })}\n\n`,
+        );
+        res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+        return;
+      }
+
+      const payload = Buffer.from(
+        JSON.stringify({ id: 'msg_1', type: 'message', content: [{ type: 'text', text: 'ok' }], usage }),
+        'utf8',
+      );
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(payload.length) });
+      res.end(payload);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  const close = async (): Promise<void> => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  servers.push(close);
+  return { url: `http://127.0.0.1:${port}`, hits, close };
+}
+
+interface Harness {
+  proxy: RunningProxy;
+  upstream: FakeUpstream;
+  events: ProxyLogEvent[];
+  dataDir: string;
+}
+
+async function startHarness(
+  overrides: Record<string, unknown> = {},
+  upstreamOptions: { stream?: boolean; usage?: Record<string, unknown> } = {},
+): Promise<Harness> {
+  const upstream = await fakeUpstream(upstreamOptions);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-proxy-'));
+  const config: CtxraConfig = mergeConfig(defaultConfig(), {
+    ...overrides,
+    proxy: { host: '127.0.0.1', port: 0, upstreamUrl: upstream.url, timeoutMs: 5000 },
+  });
+  const events: ProxyLogEvent[] = [];
+  const proxy = await startProxyServer({
+    config,
+    cwd: dataDir,
+    logger: (event) => events.push(event),
+  });
+  servers.push(() => proxy.close());
+  return { proxy, upstream, events, dataDir };
+}
+
+function messageBody(text = 'Please refactor the proxy handler and run the tests'): Record<string, unknown> {
+  return {
+    model: 'claude-sonnet-4-5',
+    max_tokens: 512,
+    messages: [{ role: 'user', content: text }],
+  };
+}
+
+async function post(proxy: RunningProxy, pathname: string, body: unknown): Promise<Response> {
+  return fetch(`${proxy.url}${pathname}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'test-key', authorization: 'Bearer test-token' },
+    body: JSON.stringify(body),
+  });
+}
+
+/* --------------------------------- health --------------------------------- */
+
+test('GET /health: reports status, upstream, budget, and pricing note', async () => {
+  const { proxy, upstream } = await startHarness({
+    budgets: { dailyUsd: 12, monthlyUsd: 100 },
+    proxy: { host: '127.0.0.1', port: 0, upstreamUrl: 'http://placeholder', timeoutMs: 5000 },
+  });
+  const response = await fetch(`${proxy.url}/health`);
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as Record<string, any>;
+
+  assert.equal(body.status, 'ok');
+  assert.equal(body.service, 'ctxra');
+  assert.equal(body.version, '0.1.0');
+  assert.ok(body.uptimeSeconds >= 0);
+  assert.equal(body.upstream, upstream.url);
+  assert.equal(body.budget.action, 'allow');
+  assert.deepEqual(body.budget.ratios, { dailyTokens: 0, monthlyTokens: 0, dailyUsd: 0, monthlyUsd: 0 });
+  assert.match(body.pricing, /estimate/i);
+});
+
+test('GET /: shows a small service description', async () => {
+  const { proxy } = await startHarness();
+  const response = await fetch(`${proxy.url}/`);
+  const body = (await response.json()) as Record<string, any>;
+  assert.equal(body.service, 'ctxra');
+  assert.ok(Array.isArray(body.endpoints));
+});
+
+/* ------------------------------ metered proxy ----------------------------- */
+
+test('POST /v1/messages: forwards the request, meters usage, and sets Ctxra headers', async () => {
+  const { proxy, upstream, events } = await startHarness();
+  const response = await post(proxy, '/v1/messages', messageBody());
+
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-ctxra-action'), 'allow');
+  assert.ok(response.headers.get('x-ctxra-request-hash'));
+  const cost = Number(response.headers.get('x-ctxra-cost-usd'));
+  assert.ok(cost > 0);
+  assert.equal(response.headers.get('x-ctxra-cache-hit-ratio'), '0.769');
+
+  const payload = (await response.json()) as Record<string, any>;
+  assert.equal(payload.id, 'msg_1');
+
+  // upstream saw the same body and the client's auth headers
+  assert.equal(upstream.hits.length, 1);
+  assert.equal(upstream.hits[0]?.path, '/v1/messages');
+  assert.equal(upstream.hits[0]?.headers['x-api-key'], 'test-key');
+  assert.equal(JSON.parse(upstream.hits[0]?.body ?? '{}').model, 'claude-sonnet-4-5');
+
+  // one request event was logged with tokens and cost
+  const requestEvents = events.filter((event) => event.type === 'request');
+  assert.equal(requestEvents.length, 1);
+
+  const metrics = (await (await fetch(`${proxy.url}/metrics`)).json()) as Record<string, any>;
+  assert.equal(metrics.requestStats.total, 1);
+  assert.equal(metrics.requestStats.completed, 1);
+  assert.equal(metrics.tokens.input, 1200);
+  assert.equal(metrics.tokens.output, 300);
+  assert.equal(metrics.tokens.cacheRead, 4000);
+  assert.equal(metrics.tokens.total, 5500);
+  assert.equal(metrics.cache.reported, true);
+  assert.ok(metrics.costUsd > 0);
+  assert.equal(metrics.byModel['claude-sonnet-4-5'].requests, 1);
+});
+
+test('POST /v1/messages: persists the ledger so a later run sees the spend', async () => {
+  const { proxy, dataDir } = await startHarness();
+  await post(proxy, '/v1/messages', messageBody());
+
+  const ledger = path.join(dataDir, '.ctxra', 'usage.jsonl');
+  assert.equal(fs.existsSync(ledger), true);
+  const lines = fs.readFileSync(ledger, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+
+  const offline = new FinOpsEngine({ config: defaultConfig(), cwd: dataDir, persist: false });
+  assert.equal(offline.snapshot().requestStats.total, 1);
+});
+
+test('POST /v1/messages: streams SSE through and still meters the usage frames', async () => {
+  const { proxy } = await startHarness({}, { stream: true });
+  const response = await post(proxy, '/v1/messages', messageBody('stream this please'));
+
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/);
+  const text = await response.text();
+  assert.match(text, /event: message_start/);
+  assert.match(text, /event: message_stop/);
+
+  const metrics = (await (await fetch(`${proxy.url}/metrics`)).json()) as Record<string, any>;
+  assert.equal(metrics.requestStats.completed, 1);
+  assert.equal(metrics.tokens.input, 100);
+  assert.equal(metrics.tokens.output, 50);
+  assert.equal(metrics.tokens.cacheRead, 900);
+  assert.equal(metrics.cache.hitRatio, 0.9);
+});
+
+test('POST /v1/chat/completions: OpenAI-shaped requests are metered too', async () => {
+  const { proxy, upstream } = await startHarness({}, {
+    usage: { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 800 } },
+  });
+  const response = await post(proxy, '/v1/chat/completions', {
+    model: 'gpt-5-codex',
+    messages: [{ role: 'user', content: 'port the handler to OpenAI shape' }],
+  });
+  assert.equal(response.status, 200);
+  assert.equal(upstream.hits[0]?.path, '/v1/chat/completions');
+
+  const metrics = (await (await fetch(`${proxy.url}/metrics`)).json()) as Record<string, any>;
+  assert.equal(metrics.tokens.input, 200);
+  assert.equal(metrics.tokens.cacheRead, 800);
+  assert.equal(metrics.tokens.output, 200);
+  assert.ok(metrics.byModel['gpt-5-codex']);
+});
+
+/* ------------------------------- block paths ------------------------------ */
+
+test('budget cap: blocks before reaching upstream with 429 and records the block', async () => {
+  const { proxy, upstream, events } = await startHarness({ budgets: { dailyTokens: 5, monthlyTokens: 5 } });
+  const response = await post(proxy, '/v1/messages', messageBody());
+
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('x-ctxra-action'), 'block');
+  assert.match(response.headers.get('x-ctxra-reasons') ?? '', /daily_tokens_cap/);
+  const body = (await response.json()) as Record<string, any>;
+  assert.equal(body.error.type, 'ctxra_blocked');
+  assert.ok(Array.isArray(body.error.reasons));
+  assert.equal(upstream.hits.length, 0);
+
+  const metrics = (await (await fetch(`${proxy.url}/metrics`)).json()) as Record<string, any>;
+  assert.equal(metrics.requestStats.blocked, 1);
+  assert.equal(metrics.requestStats.completed, 0);
+  assert.equal(metrics.tokens.total, 0);
+  const blockedEvent = events.find((event) => event.type === 'request' && event.status === 429);
+  assert.ok(blockedEvent);
+});
+
+test('loop guard: the same request blocks at the cap without hitting upstream', async () => {
+  const { proxy, upstream } = await startHarness({
+    loopGuard: { repeatThreshold: 2, blockThreshold: 3 },
+    budgets: { dailyTokens: 10_000_000, monthlyTokens: 10_000_000, dailyUsd: 100, monthlyUsd: 1000 },
+  });
+  const body = messageBody('loop me forever and ever');
+
+  const first = await post(proxy, '/v1/messages', body);
+  assert.equal(first.status, 200);
+  const second = await post(proxy, '/v1/messages', body);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-ctxra-action'), 'warn');
+
+  const third = await post(proxy, '/v1/messages', body);
+  assert.equal(third.status, 429);
+  assert.match(third.headers.get('x-ctxra-reasons') ?? '', /loop_request_repeat/);
+  assert.equal(third.headers.get('retry-after'), '10');
+
+  assert.equal(upstream.hits.length, 2);
+});
+
+/* -------------------------------- passthrough ----------------------------- */
+
+test('GET passthrough: non-metered paths are forwarded transparently', async () => {
+  const { proxy, upstream } = await startHarness();
+  const response = await fetch(`${proxy.url}/v1/models`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-ctxra'), 'passthrough');
+  const body = (await response.json()) as Record<string, any>;
+  assert.equal(body.data[0].id, 'claude-sonnet-4-5');
+  assert.equal(upstream.hits[0]?.method, 'GET');
+});
+
+test('bad json: returns 400 without calling upstream', async () => {
+  const { proxy, upstream } = await startHarness();
+  const response = await fetch(`${proxy.url}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{ not json',
+  });
+  assert.equal(response.status, 400);
+  assert.equal(upstream.hits.length, 0);
+});
+
+test('upstream failure: returns 502 and records an error', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-proxy-down-'));
+  const config = mergeConfig(defaultConfig(), {
+    proxy: { host: '127.0.0.1', port: 0, upstreamUrl: 'http://127.0.0.1:1', timeoutMs: 2000 },
+  });
+  const proxy = await startProxyServer({ config, cwd: dataDir });
+  servers.push(() => proxy.close());
+
+  const response = await post(proxy, '/v1/messages', messageBody());
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as Record<string, any>;
+  assert.equal(body.error.type, 'ctxra_upstream_error');
+
+  const metrics = (await (await fetch(`${proxy.url}/metrics`)).json()) as Record<string, any>;
+  assert.equal(metrics.requestStats.errors, 1);
+});
+
+/* --------------------------------- formats -------------------------------- */
+
+test('GET /metrics?format=prometheus: exposes counters and budget gauges', async () => {
+  const { proxy } = await startHarness();
+  await post(proxy, '/v1/messages', messageBody());
+
+  const response = await fetch(`${proxy.url}/metrics?format=prometheus`);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /text\/plain/);
+  const text = await response.text();
+  assert.match(text, /# TYPE ctxra_requests_total counter/);
+  assert.match(text, /ctxra_requests_total 1/);
+  assert.match(text, /ctxra_tokens_total\{kind="input"\} 1200/);
+  assert.match(text, /ctxra_budget_action\{action="allow"\} 1/);
+  assert.match(text, /ctxra_prompt_cache_hit_ratio 0\.7/);
+});
+
+test('renderPrometheus: omits the reported cache gauge until a provider reports it', () => {
+  const engine = new FinOpsEngine({
+    config: defaultConfig(),
+    cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-prom-')),
+    persist: false,
+  });
+  const text = renderPrometheus(engine.snapshot());
+  assert.match(text, /ctxra_requests_total 0/);
+  assert.doesNotMatch(text, /ctxra_prompt_cache_hit_ratio /);
+  assert.match(text, /ctxra_prompt_cache_hit_ratio_estimated 0/);
+});
+
+test('extractSseUsage: merges message_start and message_delta usage', () => {
+  const text = [
+    'event: message_start',
+    'data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":90}}}',
+    '',
+    'event: message_delta',
+    'data: {"type":"message_delta","usage":{"output_tokens":7}}',
+    '',
+    'data: [DONE]',
+    'data: not-json',
+  ].join('\n');
+  const usage = extractSseUsage(text);
+  assert.deepEqual(usage, {
+    inputTokens: 10,
+    outputTokens: 7,
+    cacheReadTokens: 90,
+    cacheCreationTokens: 0,
+    cacheReported: true,
+  });
+  assert.equal(extractSseUsage('event: ping\ndata: {"type":"ping"}'), null);
+});
+
+test('port conflict: a second proxy on the same port fails with a helpful error', async () => {
+  const { proxy } = await startHarness();
+  const config = mergeConfig(defaultConfig(), {
+    proxy: { host: proxy.host, port: proxy.port, upstreamUrl: 'http://127.0.0.1:1', timeoutMs: 1000 },
+  });
+  await assert.rejects(() => startProxyServer({ config }), /EADDRINUSE/);
+});

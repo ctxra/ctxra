@@ -1,0 +1,399 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { defaultConfig, mergeConfig, type CtxraConfig } from '../src/core/config.js';
+import {
+  FinOpsEngine,
+  computeCostUsd,
+  dayKeyOf,
+  extractRequestFeatures,
+  monthKeyOf,
+  normalizeUsage,
+} from '../src/core/finops.js';
+
+const FIXED = Date.parse('2026-12-30T00:30:00.000Z');
+
+function tempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-finops-'));
+}
+
+function configWith(overrides: Parameters<typeof mergeConfig>[1]): CtxraConfig {
+  return mergeConfig(defaultConfig(), overrides);
+}
+
+function engineFor(
+  overrides: Parameters<typeof mergeConfig>[1] = {},
+  options: { now?: number; dataDir?: string } = {},
+): FinOpsEngine {
+  return new FinOpsEngine({
+    config: configWith(overrides),
+    cwd: options.dataDir ?? tempDir(),
+    now: () => options.now ?? FIXED,
+  });
+}
+
+function body(messages: Array<{ role: string; content: string }>, extra: Record<string, unknown> = {}): unknown {
+  return {
+    model: 'claude-sonnet-4-5',
+    max_tokens: 1024,
+    system: 'You are a careful coding agent. '.repeat(10),
+    messages,
+    ...extra,
+  };
+}
+
+/* --------------------------------- usage --------------------------------- */
+
+test('normalizeUsage: Anthropic message_start + message_delta fields', () => {
+  const usage = normalizeUsage({
+    input_tokens: 1000,
+    output_tokens: 200,
+    cache_read_input_tokens: 8000,
+    cache_creation_input_tokens: 500,
+  });
+  assert.deepEqual(usage, {
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheReadTokens: 8000,
+    cacheCreationTokens: 500,
+    cacheReported: true,
+  });
+});
+
+test('normalizeUsage: OpenAI chat usage subtracts cached tokens from prompt tokens', () => {
+  const usage = normalizeUsage({
+    prompt_tokens: 1200,
+    completion_tokens: 300,
+    prompt_tokens_details: { cached_tokens: 1000 },
+  });
+  assert.equal(usage.inputTokens, 200);
+  assert.equal(usage.outputTokens, 300);
+  assert.equal(usage.cacheReadTokens, 1000);
+  assert.equal(usage.cacheReported, true);
+});
+
+test('normalizeUsage: OpenAI Responses usage and missing/garbage usage', () => {
+  const responses = normalizeUsage({ input_tokens: 500, output_tokens: 50, input_tokens_details: { cached_tokens: 100 } });
+  assert.equal(responses.inputTokens, 400);
+  assert.equal(responses.cacheReadTokens, 100);
+
+  assert.deepEqual(normalizeUsage(null), {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    cacheReported: false,
+  });
+  assert.equal(normalizeUsage({ input_tokens: 'nope' }).inputTokens, 0);
+});
+
+test('computeCostUsd: applies per-MTok prices including cache rows', () => {
+  const cost = computeCostUsd(
+    { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75 },
+    { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 1_000_000, cacheCreationTokens: 1_000_000 },
+  );
+  assert.equal(Number(cost.toFixed(6)), 22.05);
+});
+
+/* ---------------------------- request features ---------------------------- */
+
+test('extractRequestFeatures: counts system, tools, and message tokens separately', () => {
+  const config = defaultConfig();
+  const features = extractRequestFeatures(
+    body(
+      [
+        { role: 'user', content: 'first message' },
+        { role: 'assistant', content: 'second message about the proxy handler' },
+      ],
+      { tools: [{ name: 'Read', input_schema: { type: 'object' } }] },
+    ),
+    config,
+  );
+  assert.equal(features.model, 'claude-sonnet-4-5');
+  assert.ok(features.systemTokens > 0);
+  assert.ok(features.messageTokens > 0);
+  assert.equal(features.promptTokens, features.systemTokens + features.messageTokens);
+  // prefix excludes the last message
+  assert.ok(features.prefixTokens > features.systemTokens);
+  assert.ok(features.prefixTokens < features.promptTokens);
+  assert.equal(features.maxOutputTokens, 1024);
+  assert.ok(features.estimatedMaxCostUsd !== null && features.estimatedMaxCostUsd > features.estimatedInputCostUsd);
+  assert.equal(features.requestHash.length, 64);
+  assert.equal(features.prefixHash.length, 64);
+  assert.ok(features.stepHash !== null);
+});
+
+test('extractRequestFeatures: identical bodies hash identically; reordered keys too', () => {
+  const config = defaultConfig();
+  const a = extractRequestFeatures(body([{ role: 'user', content: 'hello world, please continue' }]), config);
+  const b = extractRequestFeatures(
+    body([{ role: 'user', content: 'hello world, please continue' }]),
+    config,
+  );
+  assert.equal(a.requestHash, b.requestHash);
+  assert.equal(a.stepHash, b.stepHash);
+});
+
+test('extractRequestFeatures: tiny last messages are not treated as a loop step', () => {
+  const config = defaultConfig();
+  const features = extractRequestFeatures(
+    {
+      model: 'gpt-5-codex',
+      input: [
+        { role: 'system', content: 'system prompt' },
+        { role: 'user', content: 'ok' },
+      ],
+    },
+    config,
+  );
+  assert.equal(features.model, 'gpt-5-codex');
+  assert.equal(features.stepHash, null);
+  assert.ok(features.promptTokens > 0);
+});
+
+test('extractRequestFeatures: unknown models still meter', () => {
+  const features = extractRequestFeatures({ model: 'my-local-llm', messages: [{ role: 'user', content: 'hi there' }] }, defaultConfig());
+  assert.equal(features.model, 'my-local-llm');
+  assert.ok(features.estimatedInputCostUsd > 0);
+});
+
+/* ------------------------------- loop guard ------------------------------- */
+
+test('preflight: identical requests warn at the threshold and block at the cap', () => {
+  const engine = engineFor();
+  const same = body([{ role: 'user', content: 'run the tests again please' }]);
+
+  const first = engine.preflight(same);
+  assert.equal(first.action, 'allow');
+  assert.equal(first.loop.requestRepeats, 1);
+  assert.equal(first.loop.kind, null);
+
+  engine.preflight(same);
+  const third = engine.preflight(same);
+  assert.equal(third.loop.requestRepeats, 3);
+  assert.equal(third.loop.kind, 'request');
+  assert.equal(third.action, 'warn');
+  assert.ok(third.reasons.some((r) => r.code === 'loop_request_repeat' && r.action === 'warn'));
+
+  engine.preflight(same);
+  const fifth = engine.preflight(same);
+  assert.equal(fifth.loop.requestRepeats, 5);
+  assert.equal(fifth.action, 'block');
+  assert.ok(fifth.reasons.some((r) => r.code === 'loop_request_repeat' && r.action === 'block'));
+});
+
+test('preflight: repeated tool calls (new request, same last step) are caught', () => {
+  const engine = engineFor();
+  const step = 'Read(src/proxy/server.ts) — read the whole file to find the bug';
+  const attempt = (context: string): unknown =>
+    body([
+      { role: 'user', content: context },
+      { role: 'assistant', content: 'looking into it' },
+      { role: 'user', content: step },
+    ]);
+  for (let i = 0; i < 2; i += 1) engine.preflight(attempt(`attempt ${i} with different context`));
+  const result = engine.preflight(attempt('attempt 2 with different context'));
+
+  assert.equal(result.loop.requestRepeats, 1);
+  assert.equal(result.loop.stepRepeats, 3);
+  assert.equal(result.loop.kind, 'step');
+  assert.equal(result.action, 'warn');
+});
+
+test('preflight: loop guard can be disabled', () => {
+  const engine = engineFor({ loopGuard: { enabled: false } });
+  const same = body([{ role: 'user', content: 'again and again and again' }]);
+  for (let i = 0; i < 8; i += 1) {
+    const result = engine.preflight(same);
+    assert.equal(result.action, 'allow');
+    assert.equal(result.loop.action, 'allow');
+  }
+});
+
+test('preflight: entries older than the TTL leave the loop window', () => {
+  let now = FIXED;
+  const engine = new FinOpsEngine({
+    config: configWith({ loopGuard: { ttlMs: 60_000 } }),
+    cwd: tempDir(),
+    now: () => now,
+  });
+  const same = body([{ role: 'user', content: 'the same request text over and over' }]);
+  engine.preflight(same);
+  engine.preflight(same);
+  now += 120_000;
+  const after = engine.preflight(same);
+  assert.equal(after.loop.requestRepeats, 1);
+  assert.equal(after.action, 'allow');
+});
+
+/* --------------------------------- budgets -------------------------------- */
+
+test('preflight: warns at warnRatio and blocks when the token cap is exceeded', () => {
+  const engine = engineFor({ budgets: { dailyTokens: 300, monthlyTokens: 10_000_000, warnRatio: 0.8 } });
+  const small = body([{ role: 'user', content: 'short' }], { system: 'small system prompt' });
+  const big = body([{ role: 'user', content: 'x'.repeat(4000) }]);
+
+  engine.record(engine.preflight(small), {
+    outcome: 'completed',
+    usage: { input_tokens: 200, output_tokens: 60 },
+  });
+
+  const warn = engine.preflight(body([{ role: 'user', content: 'y'.repeat(120) }], { system: 's' }));
+  assert.equal(warn.action, 'warn');
+  assert.ok(warn.reasons.some((r) => r.code === 'daily_tokens_cap' && r.action === 'warn'));
+
+  const blocked = engine.preflight(big);
+  assert.equal(blocked.action, 'block');
+  assert.ok(blocked.reasons.some((r) => r.code === 'daily_tokens_cap' && r.action === 'block'));
+});
+
+test('preflight: USD caps block on projected prompt cost', () => {
+  const engine = engineFor({ budgets: { dailyUsd: 0.001, dailyTokens: 10_000_000, warnRatio: 0.9 } });
+  const result = engine.preflight({ model: 'claude-opus-4-5', messages: [{ role: 'user', content: 'z'.repeat(8000) }] });
+  assert.equal(result.action, 'block');
+  assert.ok(result.reasons.some((r) => r.code === 'daily_usd_cap' && r.action === 'block'));
+});
+
+test('budgetStatus: reports ratios and resets at the local day boundary', () => {
+  let now = Date.parse('2026-12-30T14:00:00.000Z');
+  const engine = new FinOpsEngine({
+    config: configWith({ budgets: { dailyUsd: 10, dailyTokens: 1000 } }),
+    cwd: tempDir(),
+    now: () => now,
+  });
+  const decision = engine.preflight(body([{ role: 'user', content: 'hi' }]));
+  engine.record(decision, { outcome: 'completed', usage: { input_tokens: 500, output_tokens: 100 } });
+
+  const before = engine.budgetStatus();
+  assert.equal(before.usage.dayTokens, 600);
+  assert.ok(before.ratios.dailyTokens > 0.5);
+  assert.equal(before.usage.dayKey, dayKeyOf(now));
+
+  now += 24 * 3600_000;
+  const after = engine.budgetStatus();
+  assert.equal(after.usage.dayTokens, 0);
+  assert.equal(after.usage.dayKey, dayKeyOf(now));
+  assert.notEqual(after.usage.dayKey, before.usage.dayKey);
+  assert.equal(after.usage.monthKey, monthKeyOf(now));
+});
+
+/* -------------------------------- recording ------------------------------- */
+
+test('record: accumulates tokens, cost, cache ratio, and per-model usage', () => {
+  const engine = engineFor();
+  const request = body([{ role: 'user', content: 'please implement the feature' }]);
+  const decision = engine.preflight(request);
+  const record = engine.record(decision, {
+    outcome: 'completed',
+    httpStatus: 200,
+    usage: { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 3000, cache_creation_input_tokens: 0 },
+  });
+
+  assert.equal(record.outcome, 'completed');
+  assert.equal(record.tokens, 4500);
+  assert.equal(record.cacheReported, true);
+  assert.equal(record.cacheHitRatio, 0.75);
+  assert.ok(record.costUsd > 0);
+
+  const snap = engine.snapshot();
+  assert.equal(snap.requestStats.total, 1);
+  assert.equal(snap.requestStats.completed, 1);
+  assert.equal(snap.tokens.total, 4500);
+  assert.equal(snap.tokens.cacheRead, 3000);
+  assert.equal(snap.cache.reported, true);
+  assert.equal(snap.cache.hitRatio, 0.75);
+  assert.equal(snap.byModel['claude-sonnet-4-5']?.requests, 1);
+  assert.ok((snap.byModel['claude-sonnet-4-5']?.costUsd ?? 0) > 0);
+});
+
+test('record: counts duplicate prefixes and reports an estimated cache ratio', () => {
+  const engine = engineFor();
+  const system = 'Shared system prompt for the whole repository. '.repeat(5);
+  const usage = { input_tokens: 500, output_tokens: 100 };
+
+  const first = engine.preflight(body([{ role: 'user', content: 'first task' }], { system }));
+  const firstRecord = engine.record(first, { outcome: 'completed', usage });
+  assert.equal(firstRecord.duplicatePrefix, false);
+  assert.ok(firstRecord.prefixTokens > 0);
+
+  const second = engine.preflight(body([{ role: 'user', content: 'second task entirely' }], { system }));
+  const secondRecord = engine.record(second, { outcome: 'completed', usage });
+  assert.equal(secondRecord.duplicatePrefix, true);
+
+  const snap = engine.snapshot();
+  assert.equal(snap.duplicateContext.repeatedRequests, 1);
+  assert.ok(snap.duplicateContext.duplicateTokens > 0);
+  assert.ok(snap.duplicateContext.duplicateRatio > 0 && snap.duplicateContext.duplicateRatio < 1);
+  assert.ok(snap.cache.estimatedHitRatio > 0);
+});
+
+test('record: blocked and error outcomes are counted without spending', () => {
+  const engine = engineFor({ budgets: { dailyTokens: 1, monthlyTokens: 1 } });
+  const blocked = engine.preflight(body([{ role: 'user', content: 'this will be blocked' }]));
+  assert.equal(blocked.action, 'block');
+  const blockedRecord = engine.record(blocked, { outcome: 'blocked', httpStatus: 429 });
+  assert.equal(blockedRecord.tokens, 0);
+  assert.equal(blockedRecord.costUsd, 0);
+
+  const other = engineFor();
+  const errorDecision = other.preflight(body([{ role: 'user', content: 'boom' }]));
+  const errorRecord = other.record(errorDecision, { outcome: 'error', httpStatus: 500 });
+  assert.equal(errorRecord.tokens, 0);
+
+  const snap = other.snapshot();
+  assert.equal(snap.requestStats.errors, 1);
+  assert.equal(snap.requestStats.completed, 0);
+});
+
+test('ledger: usage persists to usage.jsonl and reloads into a fresh engine', () => {
+  const dir = tempDir();
+  const first = engineFor({}, { dataDir: dir });
+  const decision = first.preflight(body([{ role: 'user', content: 'persist me' }]));
+  first.record(decision, { outcome: 'completed', usage: { input_tokens: 200, output_tokens: 100 } });
+
+  const ledger = path.join(dir, '.ctxra', 'usage.jsonl');
+  assert.equal(fs.existsSync(ledger), true);
+  const lines = fs.readFileSync(ledger, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+  const parsed = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>;
+  assert.equal(parsed.outcome, 'completed');
+  assert.equal(parsed.tokens, 300);
+  // the ledger never stores prompt or response text
+  assert.equal(JSON.stringify(parsed).includes('persist me'), false);
+
+  const second = engineFor({}, { dataDir: dir });
+  const snap = second.snapshot();
+  assert.equal(snap.requestStats.total, 1);
+  assert.equal(snap.tokens.total, 300);
+});
+
+test('ledger: corrupt lines are skipped instead of failing the engine', () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, '.ctxra'), { recursive: true });
+  const ledger = path.join(dir, '.ctxra', 'usage.jsonl');
+  fs.writeFileSync(
+    ledger,
+    [
+      '{"ts":"2026-12-30T00:00:00.000Z","tokens":100,"inputTokens":100,"outcome":"completed","costUsd":0.01}',
+      '{ torn line',
+      '',
+      '{"nope":true}',
+    ].join('\n'),
+  );
+  const engine = engineFor({}, { dataDir: dir });
+  const snap = engine.snapshot();
+  assert.equal(snap.requestStats.total, 1);
+  assert.equal(snap.tokens.total, 100);
+});
+
+test('snapshot: exposes pricing provenance and budget action', () => {
+  const snap = engineFor().snapshot();
+  assert.equal(snap.service, 'ctxra');
+  assert.match(snap.pricing.note, /estimate/i);
+  assert.ok(snap.pricing.models.includes('default'));
+  assert.equal(snap.budget.action, 'allow');
+  assert.equal(snap.cache.hitRatio, null);
+  assert.equal(snap.cache.reported, false);
+});

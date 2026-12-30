@@ -1,0 +1,223 @@
+# Ctxra
+
+**Token FinOps, loop guard, and session handoff for coding agents — local-first, one proxy, zero cloud.**
+
+Claude Code, Cursor, Codex, and whatever agent ships next month all burn tokens in the dark: nobody sees the per-session cost until the invoice, agents silently loop on the same failing tool call, and every new session re-reads the same 40k-token context to relearn what the last one already knew. Ctxra sits in front of your model API and on your machine, and makes all three visible and controllable.
+
+```bash
+npx ctxra proxy      # budget caps, loop guard, cache + spend metrics on 127.0.0.1:8787
+npx ctxra handoff    # ~2,000-token packet so the next agent picks up where the last one stopped
+```
+
+- **No cloud, no account, no telemetry.** Everything is a local file.
+- **Provider-agnostic.** Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses shapes.
+- **Apache-2.0 core.** The proxy, FinOps engine, handoff format, and secret-masking hook are fully open. Team/enterprise control plane is a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
+
+---
+
+## Why this exists
+
+Three bottlenecks show up the moment a team runs more than one agent:
+
+| Problem | What it costs | What Ctxra does |
+| --- | --- | --- |
+| Invisible spend per session/agent/model | Surprise invoices, no chargeback, no idea which prompt is expensive | Per-request token + USD metering against a configurable price table, with daily/monthly caps that **warn** and then **block** |
+| Runaway loops | An agent retries the same tool call 40 times at full context cost | Hash-based loop guard on the whole request **and** on the last step/tool call |
+| Cold-start re-explaining | Every handoff burns tokens and a human's patience | A standard ~2,000-token handoff packet (`goal`, `touchedFiles`, `decisions`, `failedAttempts`, `nextSteps`) validated before it is handed over |
+
+Plus the metrics nobody measures: **prompt-cache hit ratio** and **duplicate-context ratio** — how much of the prefix you pay for was already sent in the last 30 minutes.
+
+## Install
+
+```bash
+# from npm (once published)
+npx ctxra init
+npx ctxra proxy
+
+# from source today
+git clone https://github.com/RosieOh/ctxra
+cd ctxra && npm install && npm run build
+node dist/cli.js init
+node dist/cli.js proxy
+```
+
+Requires Node.js 20+. No native modules, no database server, no build toolchain beyond TypeScript.
+
+## 60-second tour
+
+```bash
+ctxra init                     # writes .ctxra/config.json with caps, loop guard, price table
+
+ctxra proxy                    # 127.0.0.1:8787
+#   in another terminal:
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+claude "refactor the parser"   # normal use — Ctxra meters it
+
+ctxra metrics                  # spend, tokens, cache hit rate, loop stats, budget status
+
+ctxra handoff create --file examples/handoff.json
+#   → saved ho_20261230_ab12cd · 412/2000 tokens
+#   → Markdown packet you paste as the first message in Cursor/Codex
+```
+
+A blocked request looks like this — nothing reaches the provider:
+
+```json
+HTTP/1.1 429 Too Many Requests
+x-ctxra-action: block
+x-ctxra-reasons: daily_usd_cap
+
+{"type":"error","error":{"type":"ctxra_blocked",
+ "message":"Ctxra blocked this request: daily USD cap reached: $25.04 would exceed the $25.00 cap. ..."}}
+```
+
+## How it works
+
+```
+┌─────────────┐   ┌─────────────┐   ┌─────────────┐
+│ Claude Code │   │   Cursor    │   │    Codex    │
+└──────┬──────┘   └──────┬──────┘   └──────┬──────┘
+       └───────────┬─────┴───────────┬─────┘
+                   ▼                 ▼
+         ┌───────────────────────────────────┐
+         │   ctxra proxy  (127.0.0.1:8787)   │
+         │  A  FinOps: tokens, USD, cache,   │
+         │     duplicate context, loop guard │
+         │  B  Secret guard hook (redact)    │
+         │  C  Handoff packets (JSONL)       │
+         └───────────────┬───────────────────┘
+                         ▼
+              api.anthropic.com · api.openai.com · any
+                         │
+                  .ctxra/usage.jsonl      (hashes + token counts + cost — never prompts)
+                  .ctxra/handoffs.jsonl   (handoff packets)
+```
+
+Everything Ctxra decides is a pure function of the request body, the config, and the local ledger — so behaviour is reproducible and auditable.
+
+### A — Token FinOps engine (`src/core/finops.ts`)
+
+| Signal | How it is computed |
+| --- | --- |
+| Prompt/output tokens | Provider-reported usage when available; otherwise a deterministic estimate (≈4 ASCII chars/token, 1 token per CJK character) |
+| Cost | Configurable price table (`prices` in config), longest-prefix match on the model id, `default` row for unknown models — every number is labelled an estimate |
+| Budget verdict | `allow` → `warn` at `warnRatio` of any cap → `block` above any cap. Caps: daily/monthly tokens and USD, resetting at local midnight / month start |
+| Loop detection | Rolling window (default 64 requests / 10 min). Same full request ≥3× → warn, ≥5× → block; same last step (tool call) ≥3× → warn |
+| Prompt-cache rate | Provider-reported `cache_read / (input + cache_read + cache_creation)` when the API reports it; otherwise an estimate from prefixes resent within 30 minutes |
+| Duplicate context | Prefix tokens (system + tools + all messages except the last) that were already seen in the last 30 minutes — i.e. context you paid for twice |
+
+The ledger is append-only JSONL: `ts, model, outcome, tokens, costUsd, cacheHitRatio, loopAction, prefixHash, requestHash`. No prompt text, no completions, no API keys.
+
+### B — Secret guard (`src/core/secret-guard.ts`)
+
+v0.1 ships the open-source hook, not the enterprise engine: `scan` / `redact` / `restore` over a default pattern set (Anthropic, OpenAI, GitHub, AWS, Google, Slack tokens, JWTs, Bearer headers, PEM private keys, `.env` values, URL-embedded passwords). Handoff packets are redacted before they are written to disk. The Scale plan swaps the implementation behind the same interface (entropy scoring, org policies, managed vault).
+
+### C — Handoff packets (`src/core/handoff.ts`)
+
+A fixed schema instead of a wall of chat history:
+
+```json
+{
+  "version": 1,
+  "id": "ho_20261230_ab12cd",
+  "createdAt": "2026-12-30T01:00:00.000Z",
+  "from": "claude-code",
+  "to": "cursor",
+  "goal": "Finish budget caps in the proxy and cover them with tests.",
+  "touchedFiles": [{ "path": "src/proxy/server.ts", "change": "block path + headers" }],
+  "decisions": [{ "decision": "JSONL over SQLite", "rationale": "no native build step", "alternatives": ["better-sqlite3"] }],
+  "failedAttempts": [{ "attempt": "node:sqlite WAL", "error": "experimental flag", "lesson": "ship JSONL first" }],
+  "nextSteps": [{ "step": "add SSE usage test", "priority": "high" }],
+  "tokenBudget": { "limit": 2000, "used": 412, "remaining": 1588 }
+}
+```
+
+`create` validates the packet, estimates its tokens, masks secrets, and stores it in `.ctxra/handoffs.jsonl`. `show` renders it as Markdown for the next agent; `validate` checks any packet file (including `token_budget_exceeded`).
+
+## CLI
+
+```
+ctxra init                                   create .ctxra/config.json
+ctxra proxy [--port 8787] [--upstream URL]   run the metering proxy
+ctxra metrics [--json|--prometheus]          live proxy metrics, or the local ledger
+ctxra handoff create|show|list|validate      handoff packets
+```
+
+`ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--data-dir`, `--quiet`.
+
+### Endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Liveness, upstream, uptime, budget ratios, pricing provenance |
+| `GET /metrics` | Full JSON snapshot (requests, tokens, cost, cache, duplication, loops, budget, per-model) |
+| `GET /metrics?format=prometheus` | Prometheus text exposition for Grafana/Alertmanager |
+| `POST /v1/messages`, `/v1/chat/completions`, `/v1/responses` | Metered and guarded (JSON and SSE) |
+| anything else | Transparent passthrough (`x-ctxra: passthrough`) |
+
+Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`, `x-ctxra-request-hash`.
+
+## Configuration
+
+`.ctxra/config.json` (all keys optional — defaults shown):
+
+```json
+{
+  "dataDir": ".ctxra",
+  "proxy": { "host": "127.0.0.1", "port": 8787, "upstreamUrl": "https://api.anthropic.com", "timeoutMs": 120000 },
+  "budgets": { "dailyTokens": 2000000, "monthlyTokens": 40000000, "dailyUsd": 25, "monthlyUsd": 400, "warnRatio": 0.8 },
+  "loopGuard": { "enabled": true, "windowSize": 64, "ttlMs": 600000, "repeatThreshold": 3, "blockThreshold": 5, "minStepChars": 24 },
+  "prices": {
+    "claude-sonnet-4-5": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 },
+    "default": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 }
+  }
+}
+```
+
+Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_PORT`, `CTXRA_UPSTREAM_URL`, `CTXRA_DAILY_USD`, `CTXRA_MONTHLY_USD`, `CTXRA_DAILY_TOKENS`, `CTXRA_MONTHLY_TOKENS`, `CTXRA_WARN_RATIO`, `CTXRA_DATA_DIR`) < CLI flags.
+
+**Prices are estimates.** They are shipped to make the numbers useful on day one, not to be authoritative — override them for your contract, and treat the ledger as a budget signal, not an invoice.
+
+## Security & privacy
+
+- **Local-first.** No telemetry, no analytics, no outbound calls except the ones your agent was already making.
+- **The ledger stores metadata only:** hashes, token counts, cost, timing. Never prompt text, completions, or credentials.
+- **Secrets are masked** in handoff packets before they touch disk.
+- **The proxy binds to `127.0.0.1`** by default; if you change `--host`, put it behind your own network controls.
+- The proxy forwards your auth headers untouched and never logs them.
+
+## Development
+
+```bash
+npm install
+npm test        # build + typecheck tests + node --test (85 tests: unit + proxy integration)
+npm run build   # dist/ (CLI + library)
+```
+
+Layout: `src/core/` (config, tokens, finops, handoff, handoff-store, secret-guard), `src/proxy/server.ts`, `src/cli.ts`, `tests/`.
+
+## Open-Core boundary
+
+| Capability | OSS core (Apache-2.0) | Cloud / Enterprise (paid) |
+| --- | --- | --- |
+| Local proxy, budget caps, loop guard, cache/duplication metrics | ✅ | ✅ |
+| Handoff packets + JSONL store | ✅ | ✅ |
+| Basic regex secret masking | ✅ | ✅ |
+| `PolicyGate` / `SecretGuard` interfaces | ✅ | ✅ |
+| Multi-user team sync, shared dashboards | — | ✅ |
+| RBAC, default-deny tool gates, per-agent quotas | — | ✅ |
+| SSO/OIDC, immutable audit log, 1-year retention | — | ✅ |
+| Managed vault for secrets, VPC/on-prem | — | ✅ |
+
+Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md). Everything in `src/` is Apache-2.0; the paid control plane lives in a separate repository.
+
+## Roadmap
+
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, handoff packets, secret-mask hook, CI.
+- **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
+- **v0.3** — per-agent and per-project attribution, CSV/JSON export, cost dashboards.
+- **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE). "Ctxra" and the paid cloud features are governed separately; the core in this repository stays open.

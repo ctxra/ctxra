@@ -1,0 +1,60 @@
+{
+  "name": "ctxra",
+  "version": "0.1.0",
+  "description": "Coding agent token FinOps, budget caps, and session handoff proxy (Open-Core Apache-2.0)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "ctxra": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "docs"
+  ],
+  "keywords": [
+    "ai-agents",
+    "finops",
+    "llm",
+    "proxy",
+    "claude-code",
+    "cursor",
+    "codex",
+    "token-budget",
+    "handoff",
+    "open-core"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RosieOh/ctxra.git"
+  },
+  "homepage": "https://github.com/RosieOh/ctxra#readme",
+  "bugs": {
+    "url": "https://github.com/RosieOh/ctxra/issues"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"try{require('node:fs').chmodSync('dist/cli.js',0o755)}catch{}\"",
+    "dev": "tsc -w -p tsconfig.json",
+    "start": "node dist/cli.js",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "test:unit": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "clean": "node -e \"const fs=require('node:fs');for(const d of ['dist','dist-test'])fs.rmSync(d,{recursive:true,force:true})\"",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

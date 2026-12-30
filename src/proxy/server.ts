@@ -1,0 +1,801 @@
+import http from 'node:http';
+import https from 'node:https';
+import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
+import { CTXRA_VERSION, type CtxraConfig } from '../core/config.js';
+import {
+  FinOpsEngine,
+  normalizeUsage,
+  type Action,
+  type FinOpsSnapshot,
+  type NormalizedUsage,
+  type PreflightResult,
+} from '../core/finops.js';
+import { isRecord, shortHash } from '../core/tokens.js';
+
+/** POST endpoints whose JSON bodies/responses are metered and guarded. */
+export const METERED_PATHS: ReadonlySet<string> = new Set(['/v1/messages', '/v1/chat/completions', '/v1/responses']);
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_RESPONSE_CAPTURE_BYTES = 32 * 1024 * 1024;
+const MAX_SSE_CAPTURE_BYTES = 4 * 1024 * 1024;
+
+export interface ProxyRequestLog {
+  type: 'request';
+  method: string;
+  path: string;
+  status: number;
+  action: Action;
+  model?: string;
+  tokens?: number;
+  costUsd?: number;
+  cacheHitRatio?: number | null;
+  repeats?: number;
+  durationMs: number;
+  blockedBy?: string[];
+}
+
+export interface ProxyErrorLog {
+  type: 'error';
+  path: string;
+  message: string;
+}
+
+export type ProxyLogEvent = ProxyRequestLog | ProxyErrorLog;
+export type ProxyLogger = (event: ProxyLogEvent) => void;
+
+export function formatLogEvent(event: ProxyLogEvent): string {
+  const ts = new Date().toISOString();
+  if (event.type === 'error') return `[${ts}] upstream error ${event.path}: ${event.message}`;
+  const parts: string[] = [`[${ts}] ${event.method} ${event.path} → ${event.status} (${event.action})`];
+  if (event.model) parts.push(`model=${event.model}`);
+  if (event.tokens !== undefined) parts.push(`tokens=${event.tokens}`);
+  if (event.costUsd !== undefined) parts.push(`cost=$${event.costUsd.toFixed(6)}`);
+  if (event.cacheHitRatio !== undefined && event.cacheHitRatio !== null) {
+    parts.push(`cache=${(event.cacheHitRatio * 100).toFixed(0)}%`);
+  }
+  if (event.repeats !== undefined && event.repeats > 1) parts.push(`repeats=${event.repeats}`);
+  parts.push(`${Math.round(event.durationMs)}ms`);
+  if (event.blockedBy && event.blockedBy.length > 0) parts.push(`blocked=${event.blockedBy.join(',')}`);
+  return parts.join(' ');
+}
+
+export interface ProxyServerOptions {
+  config: CtxraConfig;
+  engine?: FinOpsEngine;
+  dataDir?: string;
+  cwd?: string;
+  logger?: ProxyLogger;
+  now?: () => number;
+}
+
+export interface RunningProxy {
+  server: http.Server;
+  engine: FinOpsEngine;
+  host: string;
+  port: number;
+  url: string;
+  close(): Promise<void>;
+}
+
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+interface HandlerContext {
+  config: CtxraConfig;
+  engine: FinOpsEngine;
+  logger: ProxyLogger;
+  now: () => number;
+  startedAt: number;
+  upstreamBase: string;
+  upstreamDisplay: string;
+}
+
+function parseUpstream(upstreamUrl: string): { base: string; display: string } {
+  const url = new URL(upstreamUrl);
+  const display = `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
+  return { base: upstreamUrl.replace(/\/+$/, ''), display };
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+  pretty = false,
+): void {
+  const payload = Buffer.from(`${JSON.stringify(body, null, pretty ? 2 : undefined)}\n`, 'utf8');
+  if (res.headersSent) {
+    res.end(payload);
+    return;
+  }
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(payload.length),
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function errorBody(type: string, message: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { type: 'error', error: { type, message, ...extra } };
+}
+
+function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk: Buffer) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        reject(new HttpError(413, `request body exceeds ${maxBytes} bytes`));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!tooLarge) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (error) => reject(error));
+  });
+}
+
+function forwardableRequestHeaders(req: IncomingMessage, bodyLength: number): OutgoingHttpHeaders {
+  const headers: OutgoingHttpHeaders = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (value === undefined) continue;
+    const lower = name.toLowerCase();
+    if (lower === 'host' || lower === 'content-length' || lower === 'accept-encoding' || HOP_BY_HOP_HEADERS.has(lower)) {
+      continue;
+    }
+    headers[lower] = value;
+  }
+  headers['content-length'] = String(bodyLength);
+  // Ask for an uncompressed body so usage can be read for metering.
+  headers['accept-encoding'] = 'identity';
+  return headers;
+}
+
+function copyResponseHeaders(headers: IncomingHttpHeaders, drop: Set<string>): OutgoingHttpHeaders {
+  const out: OutgoingHttpHeaders = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    const lower = name.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower) || drop.has(lower)) continue;
+    out[lower] = value;
+  }
+  return out;
+}
+
+/**
+ * Extract usage from an SSE stream without buffering the whole response.
+ * Understands Anthropic `message_start` / `message_delta`, OpenAI chat final
+ * chunks, and OpenAI Responses `response.completed` events.
+ */
+export function extractSseUsage(text: string): NormalizedUsage | null {
+  const merged: Record<string, unknown> = {};
+  let found = false;
+
+  const consume = (payload: unknown): void => {
+    if (!isRecord(payload)) return;
+    const candidates: unknown[] = [
+      payload.usage,
+      isRecord(payload.message) ? payload.message.usage : undefined,
+      isRecord(payload.response) ? payload.response.usage : undefined,
+    ];
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      found = true;
+      for (const key of [
+        'input_tokens',
+        'output_tokens',
+        'cache_read_input_tokens',
+        'cache_creation_input_tokens',
+        'prompt_tokens',
+        'completion_tokens',
+        'prompt_tokens_details',
+        'input_tokens_details',
+      ]) {
+        if (candidate[key] !== undefined) merged[key] = candidate[key];
+      }
+    }
+  };
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const data = trimmed.slice(5).trim();
+    if (data === '' || data === '[DONE]') continue;
+    try {
+      consume(JSON.parse(data));
+    } catch {
+      // Non-JSON event payload — ignore.
+    }
+  }
+
+  return found ? normalizeUsage(merged) : null;
+}
+
+interface PromSample {
+  labels?: Record<string, string>;
+  value: number;
+}
+
+function promLabels(labels?: Record<string, string>): string {
+  if (!labels) return '';
+  const inner = Object.entries(labels)
+    .map(([k, v]) => `${k}="${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
+    .join(',');
+  return inner === '' ? '' : `{${inner}}`;
+}
+
+function promNumber(value: number): string {
+  return Number.isFinite(value) ? String(value) : '0';
+}
+
+/** Prometheus text exposition (version 0.0.4) for a FinOps snapshot. */
+export function renderPrometheus(snap: FinOpsSnapshot): string {
+  const lines: string[] = [];
+  const family = (name: string, help: string, type: 'counter' | 'gauge', samples: PromSample[]): void => {
+    lines.push(`# HELP ${name} ${help}`);
+    lines.push(`# TYPE ${name} ${type}`);
+    for (const sample of samples) lines.push(`${name}${promLabels(sample.labels)} ${promNumber(sample.value)}`);
+  };
+
+  family('ctxra_requests_total', 'Total requests seen by the proxy (metered and blocked).', 'counter', [
+    { value: snap.requestStats.total },
+  ]);
+  family('ctxra_requests_completed_total', 'Requests forwarded upstream that completed.', 'counter', [
+    { value: snap.requestStats.completed },
+  ]);
+  family('ctxra_requests_blocked_total', 'Requests blocked by Ctxra before reaching upstream.', 'counter', [
+    { value: snap.requestStats.blocked },
+  ]);
+  family('ctxra_requests_errors_total', 'Requests that failed while talking to upstream.', 'counter', [
+    { value: snap.requestStats.errors },
+  ]);
+  family('ctxra_requests_warned_total', 'Requests forwarded with at least one warning.', 'counter', [
+    { value: snap.requestStats.warned },
+  ]);
+  family('ctxra_tokens_total', 'Estimated/observed tokens by kind.', 'counter', [
+    { labels: { kind: 'input' }, value: snap.tokens.input },
+    { labels: { kind: 'output' }, value: snap.tokens.output },
+    { labels: { kind: 'cache_read' }, value: snap.tokens.cacheRead },
+    { labels: { kind: 'cache_creation' }, value: snap.tokens.cacheCreation },
+  ]);
+  family('ctxra_cost_usd_total', 'Estimated spend in USD using the configured price table.', 'counter', [
+    { value: snap.costUsd },
+  ]);
+  if (snap.cache.hitRatio !== null) {
+    family('ctxra_prompt_cache_hit_ratio', 'Provider-reported prompt-cache hit ratio (cache_read / prompt tokens).', 'gauge', [
+      { value: snap.cache.hitRatio },
+    ]);
+  }
+  family('ctxra_prompt_cache_hit_ratio_estimated', 'Estimated cache hit ratio from repeated prefixes.', 'gauge', [
+    { value: snap.cache.estimatedHitRatio },
+  ]);
+  family('ctxra_duplicate_context_tokens_total', 'Prefix tokens resent after being seen in the last 30 minutes.', 'counter', [
+    { value: snap.duplicateContext.duplicateTokens },
+  ]);
+  family('ctxra_duplicate_context_ratio', 'Duplicate prefix tokens / all prefix tokens.', 'gauge', [
+    { value: snap.duplicateContext.duplicateRatio },
+  ]);
+  family('ctxra_loops_detected_total', 'Loop-guard hits (warn + block).', 'counter', [{ value: snap.loops.detected }]);
+  family('ctxra_loops_warned_total', 'Loop-guard warnings.', 'counter', [{ value: snap.loops.warned }]);
+  family('ctxra_loops_blocked_total', 'Loop-guard blocks.', 'counter', [{ value: snap.loops.blocked }]);
+  family('ctxra_budget_ratio', 'Current usage as a fraction of each cap (1 = cap reached).', 'gauge', [
+    { labels: { window: 'daily_tokens' }, value: snap.budget.ratios.dailyTokens },
+    { labels: { window: 'monthly_tokens' }, value: snap.budget.ratios.monthlyTokens },
+    { labels: { window: 'daily_usd' }, value: snap.budget.ratios.dailyUsd },
+    { labels: { window: 'monthly_usd' }, value: snap.budget.ratios.monthlyUsd },
+  ]);
+  family('ctxra_budget_action', 'Current budget verdict as a one-hot gauge.', 'gauge', [
+    { labels: { action: 'allow' }, value: snap.budget.action === 'allow' ? 1 : 0 },
+    { labels: { action: 'warn' }, value: snap.budget.action === 'warn' ? 1 : 0 },
+    { labels: { action: 'block' }, value: snap.budget.action === 'block' ? 1 : 0 },
+  ]);
+  family('ctxra_build_info', 'Ctxra build information.', 'gauge', [
+    { labels: { version: snap.version }, value: 1 },
+  ]);
+
+  return `${lines.join('\n')}\n`;
+}
+
+export function buildProxyHandler(options: ProxyServerOptions): {
+  handler: http.RequestListener;
+  engine: FinOpsEngine;
+  startedAt: number;
+} {
+  const engine =
+    options.engine ??
+    new FinOpsEngine({
+      config: options.config,
+      cwd: options.cwd,
+      dataDir: options.dataDir,
+      now: options.now,
+      onError: (error, context) => {
+        options.logger?.({ type: 'error', path: context, message: error instanceof Error ? error.message : String(error) });
+      },
+    });
+  const config = engine.config;
+  const logger: ProxyLogger = options.logger ?? (() => {});
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  const upstream = parseUpstream(config.proxy.upstreamUrl);
+
+  const ctx: HandlerContext = {
+    config,
+    engine,
+    logger,
+    now,
+    startedAt,
+    upstreamBase: upstream.base,
+    upstreamDisplay: upstream.display,
+  };
+
+  const handler = (req: IncomingMessage, res: ServerResponse): void => {
+    const method = req.method ?? 'GET';
+    let parsed: URL;
+    try {
+      parsed = new URL(req.url ?? '/', 'http://ctxra.local');
+    } catch {
+      sendJson(res, 400, errorBody('ctxra_bad_request', 'Malformed request URL'));
+      return;
+    }
+
+    if (method === 'GET' && parsed.pathname === '/health') {
+      handleHealth(res, ctx);
+      return;
+    }
+    if (method === 'GET' && parsed.pathname === '/metrics') {
+      handleMetrics(res, parsed, ctx);
+      return;
+    }
+    if (method === 'GET' && parsed.pathname === '/') {
+      sendJson(
+        res,
+        200,
+        {
+          service: 'ctxra',
+          version: CTXRA_VERSION,
+          description: 'Local token FinOps, loop guard, and handoff control plane for coding agents',
+          endpoints: ['GET /health', 'GET /metrics', 'GET /metrics?format=prometheus', 'POST /v1/messages', 'POST /v1/chat/completions', 'POST /v1/responses'],
+        },
+        {},
+        true,
+      );
+      return;
+    }
+    if (method === 'POST' && METERED_PATHS.has(parsed.pathname)) {
+      handleMetered(req, res, parsed, ctx).catch((error: unknown) => {
+        logger({ type: 'error', path: parsed.pathname, message: error instanceof Error ? error.message : String(error) });
+        if (!res.headersSent) sendJson(res, 500, errorBody('ctxra_internal_error', 'Ctxra proxy failed to handle the request'));
+        else res.destroy();
+      });
+      return;
+    }
+    handlePassthrough(req, res, parsed, ctx).catch((error: unknown) => {
+      logger({ type: 'error', path: parsed.pathname, message: error instanceof Error ? error.message : String(error) });
+      if (!res.headersSent) sendJson(res, 502, errorBody('ctxra_upstream_error', 'Ctxra proxy failed to reach upstream'));
+      else res.destroy();
+    });
+  };
+
+  return { handler, engine, startedAt };
+}
+
+function handleHealth(res: ServerResponse, ctx: HandlerContext): void {
+  const snap = ctx.engine.snapshot();
+  sendJson(
+    res,
+    200,
+    {
+      status: 'ok',
+      service: 'ctxra',
+      role: 'proxy',
+      version: CTXRA_VERSION,
+      uptimeSeconds: Math.round(((ctx.now() - ctx.startedAt) / 1000) * 10) / 10,
+      now: new Date(ctx.now()).toISOString(),
+      upstream: ctx.upstreamDisplay,
+      dataDir: ctx.engine.dataDir,
+      ledger: ctx.engine.ledgerPath,
+      budget: {
+        action: snap.budget.action,
+        dayKey: snap.budget.usage.dayKey,
+        monthKey: snap.budget.usage.monthKey,
+        ratios: snap.budget.ratios,
+      },
+      pricing: snap.pricing.note,
+    },
+    {},
+    true,
+  );
+}
+
+function handleMetrics(res: ServerResponse, parsed: URL, ctx: HandlerContext): void {
+  const format = parsed.searchParams.get('format') ?? 'json';
+  const snap = ctx.engine.snapshot();
+  if (format === 'prometheus' || format === 'prom') {
+    const text = renderPrometheus(snap);
+    res.writeHead(200, {
+      'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+      'content-length': String(Buffer.byteLength(text)),
+    });
+    res.end(text);
+    return;
+  }
+  sendJson(
+    res,
+    200,
+    {
+      ...snap,
+      proxy: {
+        uptimeSeconds: Math.round(((ctx.now() - ctx.startedAt) / 1000) * 10) / 10,
+        upstream: ctx.upstreamDisplay,
+        ledger: ctx.engine.ledgerPath,
+      },
+    },
+    {},
+    true,
+  );
+}
+
+async function handleMetered(
+  req: IncomingMessage,
+  res: ServerResponse,
+  parsed: URL,
+  ctx: HandlerContext,
+): Promise<void> {
+  const started = ctx.now();
+  let raw: Buffer;
+  try {
+    raw = await readBody(req, MAX_REQUEST_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(res, error.status, errorBody('ctxra_bad_request', error.message));
+      return;
+    }
+    throw error;
+  }
+
+  let body: unknown;
+  try {
+    body = JSON.parse(raw.toString('utf8'));
+  } catch {
+    sendJson(res, 400, errorBody('invalid_request_error', 'Ctxra proxy expects a JSON request body'));
+    return;
+  }
+
+  const decision = ctx.engine.preflight(body);
+
+  if (decision.action === 'block') {
+    ctx.engine.record(decision, { outcome: 'blocked', httpStatus: 429 });
+    const blocking = decision.reasons.filter((reason) => reason.action === 'block');
+    const blockedBy = blocking.map((reason) => reason.code);
+    ctx.logger({
+      type: 'request',
+      method: req.method ?? 'POST',
+      path: parsed.pathname,
+      status: 429,
+      action: 'block',
+      model: decision.features.model,
+      tokens: 0,
+      costUsd: 0,
+      cacheHitRatio: null,
+      repeats: decision.loop.repeats,
+      durationMs: ctx.now() - started,
+      blockedBy,
+    });
+
+    const isLoop = blockedBy.some((code) => code.startsWith('loop_'));
+    const message = `Ctxra blocked this request: ${blocking.map((reason) => reason.message).join('; ')}. Adjust budgets or loopGuard in .ctxra/config.json, or wait for the cap to reset.`;
+    sendJson(res, 429, errorBody('ctxra_blocked', message, { reasons: decision.reasons }), {
+      'x-ctxra-action': 'block',
+      'x-ctxra-reasons': decision.reasons.map((reason) => reason.code).join(','),
+      'x-ctxra-request-hash': shortHash(decision.features.requestHash),
+      'retry-after': isLoop ? '10' : '60',
+    });
+    return;
+  }
+
+  await forwardMetered(req, res, parsed, raw, decision, ctx, started);
+}
+
+function forwardMetered(
+  req: IncomingMessage,
+  res: ServerResponse,
+  parsed: URL,
+  raw: Buffer,
+  decision: PreflightResult,
+  ctx: HandlerContext,
+  started: number,
+): Promise<void> {
+  const target = new URL(`${ctx.upstreamBase}${parsed.pathname}${parsed.search}`);
+  const transport = target.protocol === 'https:' ? https : http;
+  const headers = forwardableRequestHeaders(req, raw.length);
+
+  const actionHeaders: Record<string, string> = {
+    'x-ctxra-action': decision.action,
+    'x-ctxra-request-hash': shortHash(decision.features.requestHash),
+    'x-ctxra-est-input-tokens': String(decision.features.promptTokens),
+  };
+  if (decision.reasons.length > 0) {
+    actionHeaders['x-ctxra-reasons'] = decision.reasons.map((reason) => reason.code).join(',');
+  }
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    const upstreamReq = transport.request(target, { method: req.method ?? 'POST', headers }, (upRes) => {
+      const status = upRes.statusCode ?? 502;
+      const contentType = String(upRes.headers['content-type'] ?? '');
+      const isSse = contentType.includes('text/event-stream');
+
+      const outHeaders = copyResponseHeaders(upRes.headers, new Set(['content-length']));
+      Object.assign(outHeaders, actionHeaders);
+
+      const recordAndLog = (outcome: 'completed' | 'error', usage: unknown, normalizedUsage?: NormalizedUsage): void => {
+        const rec = ctx.engine.record(decision, { usage, normalizedUsage, outcome, httpStatus: status });
+        ctx.logger({
+          type: 'request',
+          method: req.method ?? 'POST',
+          path: parsed.pathname,
+          status,
+          action: decision.action,
+          model: decision.features.model,
+          tokens: rec.tokens,
+          costUsd: rec.costUsd,
+          cacheHitRatio: rec.cacheHitRatio,
+          repeats: decision.loop.repeats,
+          durationMs: ctx.now() - started,
+        });
+      };
+
+      if (isSse) {
+        res.writeHead(status, outHeaders);
+        const chunks: Buffer[] = [];
+        let captured = 0;
+        upRes.on('data', (chunk: Buffer) => {
+          if (!res.writableEnded) res.write(chunk);
+          if (captured < MAX_SSE_CAPTURE_BYTES) {
+            chunks.push(chunk);
+            captured += chunk.length;
+          }
+        });
+        upRes.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          recordAndLog(status >= 400 ? 'error' : 'completed', null, extractSseUsage(text) ?? undefined);
+          if (!res.writableEnded) res.end();
+          finish();
+        });
+        upRes.on('error', (error: Error) => {
+          if (!res.writableEnded) res.destroy();
+          ctx.logger({ type: 'error', path: parsed.pathname, message: error.message });
+          recordAndLog('error', null);
+          finish();
+        });
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let captured = 0;
+      let overflowed = false;
+      upRes.on('data', (chunk: Buffer) => {
+        if (captured < MAX_RESPONSE_CAPTURE_BYTES) {
+          chunks.push(chunk);
+          captured += chunk.length;
+        } else {
+          overflowed = true;
+        }
+      });
+      upRes.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        let usage: unknown = null;
+        if (!overflowed && contentType.includes('json')) {
+          try {
+            const parsedBody: unknown = JSON.parse(buf.toString('utf8'));
+            if (isRecord(parsedBody) && parsedBody.usage !== undefined) usage = parsedBody.usage;
+          } catch {
+            usage = null;
+          }
+        }
+        const outcome = status >= 400 ? 'error' : 'completed';
+        const rec = ctx.engine.record(decision, { usage, outcome, httpStatus: status });
+        ctx.logger({
+          type: 'request',
+          method: req.method ?? 'POST',
+          path: parsed.pathname,
+          status,
+          action: decision.action,
+          model: decision.features.model,
+          tokens: rec.tokens,
+          costUsd: rec.costUsd,
+          cacheHitRatio: rec.cacheHitRatio,
+          repeats: decision.loop.repeats,
+          durationMs: ctx.now() - started,
+        });
+        outHeaders['content-length'] = String(buf.length);
+        outHeaders['x-ctxra-cost-usd'] = rec.costUsd.toFixed(6);
+        if (rec.cacheHitRatio !== null) outHeaders['x-ctxra-cache-hit-ratio'] = rec.cacheHitRatio.toFixed(3);
+        outHeaders['x-ctxra-budget-action'] = ctx.engine.budgetStatus().action;
+        if (res.headersSent) {
+          res.end(buf);
+        } else {
+          res.writeHead(status, outHeaders);
+          res.end(buf);
+        }
+        finish();
+      });
+      upRes.on('error', (error: Error) => {
+        ctx.logger({ type: 'error', path: parsed.pathname, message: error.message });
+        if (!settled) recordAndLog('error', null);
+        if (!res.headersSent) {
+          sendJson(res, 502, errorBody('ctxra_upstream_error', `Upstream stream failed: ${error.message}`), actionHeaders);
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+        finish();
+      });
+    });
+
+    upstreamReq.setTimeout(ctx.config.proxy.timeoutMs, () => {
+      upstreamReq.destroy(new Error(`upstream timeout after ${ctx.config.proxy.timeoutMs}ms`));
+    });
+
+    upstreamReq.on('error', (error: Error) => {
+      if (settled) return;
+      ctx.logger({ type: 'error', path: parsed.pathname, message: error.message });
+      if (!res.headersSent) {
+        ctx.engine.record(decision, { usage: null, outcome: 'error', httpStatus: 502 });
+        sendJson(
+          res,
+          502,
+          errorBody('ctxra_upstream_error', `Ctxra could not reach upstream ${ctx.upstreamDisplay}: ${error.message}`),
+          actionHeaders,
+        );
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+      finish();
+    });
+
+    res.on('close', () => {
+      if (!res.writableFinished && !settled) {
+        upstreamReq.destroy(new Error('client disconnected'));
+      }
+    });
+
+    upstreamReq.end(raw);
+  });
+}
+
+async function handlePassthrough(
+  req: IncomingMessage,
+  res: ServerResponse,
+  parsed: URL,
+  ctx: HandlerContext,
+): Promise<void> {
+  let raw: Buffer;
+  try {
+    raw = await readBody(req, MAX_REQUEST_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(res, error.status, errorBody('ctxra_bad_request', error.message));
+      return;
+    }
+    throw error;
+  }
+
+  const target = new URL(`${ctx.upstreamBase}${parsed.pathname}${parsed.search}`);
+  const transport = target.protocol === 'https:' ? https : http;
+  const headers = forwardableRequestHeaders(req, raw.length);
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    const upstreamReq = transport.request(target, { method: req.method ?? 'GET', headers }, (upRes) => {
+      const status = upRes.statusCode ?? 502;
+      const outHeaders = copyResponseHeaders(upRes.headers, new Set());
+      outHeaders['x-ctxra'] = 'passthrough';
+      res.writeHead(status, outHeaders);
+      upRes.pipe(res);
+      upRes.on('end', finish);
+      upRes.on('error', finish);
+    });
+
+    upstreamReq.setTimeout(ctx.config.proxy.timeoutMs, () => {
+      upstreamReq.destroy(new Error(`upstream timeout after ${ctx.config.proxy.timeoutMs}ms`));
+    });
+
+    upstreamReq.on('error', (error: Error) => {
+      ctx.logger({ type: 'error', path: parsed.pathname, message: error.message });
+      if (!res.headersSent) {
+        sendJson(res, 502, errorBody('ctxra_upstream_error', `Ctxra could not reach upstream ${ctx.upstreamDisplay}: ${error.message}`));
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+      finish();
+    });
+
+    res.on('close', () => {
+      if (!res.writableFinished) upstreamReq.destroy(new Error('client disconnected'));
+    });
+
+    if (raw.length > 0) upstreamReq.end(raw);
+    else upstreamReq.end();
+  });
+}
+
+/**
+ * Start the local proxy. Pass `port: 0` in tests to bind an ephemeral port.
+ */
+export async function startProxyServer(
+  options: ProxyServerOptions & { port?: number; host?: string },
+): Promise<RunningProxy> {
+  const { handler, engine } = buildProxyHandler(options);
+  const config = engine.config;
+  const host = options.host ?? config.proxy.host;
+  const port = options.port ?? config.proxy.port;
+
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error): void => {
+      server.off('listening', onListening);
+      reject(error);
+    };
+    const onListening = (): void => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+
+  const address = server.address();
+  const actualPort = typeof address === 'object' && address !== null ? address.port : port;
+  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+
+  return {
+    server,
+    engine,
+    host,
+    port: actualPort,
+    url: `http://${displayHost}:${actualPort}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
+      }),
+  };
+}

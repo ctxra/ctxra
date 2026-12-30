@@ -1,0 +1,16 @@
+# build output
+node_modules/
+dist/
+dist-test/
+*.tsbuildinfo
+coverage/
+
+# local runtime data (ledgers can be large; keep config shareable)
+.ctxra/*
+!.ctxra/config.json
+
+# local secrets and editor noise
+.env
+.env.*
+.DS_Store
+*.log

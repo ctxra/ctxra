@@ -1,0 +1,44 @@
+{
+  "from": "claude-code",
+  "to": "cursor",
+  "project": "ctxra",
+  "goal": "Finish the budget-cap path in the proxy: wire the block response, cover it with an integration test, and keep the ledger format stable.",
+  "touchedFiles": [
+    { "path": "src/proxy/server.ts", "change": "added /health, /metrics, and the 429 block path" },
+    { "path": "src/core/finops.ts", "change": "preflight verdict + JSONL ledger" },
+    { "path": "tests/proxy.test.ts", "change": "integration tests against a fake upstream" }
+  ],
+  "decisions": [
+    {
+      "decision": "Store usage in append-only JSONL instead of SQLite",
+      "rationale": "No native build step on any OS, and the file stays diffable and greppable.",
+      "alternatives": ["better-sqlite3", "node:sqlite (experimental in Node 22)"]
+    },
+    {
+      "decision": "Compute the budget verdict before the request leaves the machine",
+      "rationale": "Blocking after the spend has already happened only explains the invoice, it does not cap it."
+    }
+  ],
+  "failedAttempts": [
+    {
+      "attempt": "metering in the response 'end' handler for SSE",
+      "error": "usage frames were still in flight, so input tokens recorded as 0",
+      "lesson": "capture the stream, parse usage, record, then end the client response"
+    },
+    {
+      "attempt": "reading upstream responses with the default accept-encoding",
+      "error": "gzipped bodies could not be parsed for usage",
+      "lesson": "force accept-encoding: identity when metering"
+    }
+  ],
+  "nextSteps": [
+    { "step": "Add a test for the 429 response headers and retry-after", "priority": "high" },
+    { "step": "Export a Grafana panel JSON that consumes /metrics?format=prometheus" },
+    { "step": "Write the 60-second demo script for the README", "priority": "medium" }
+  ],
+  "openQuestions": [
+    "Should the handoff store also mirror to .ctxra/handoffs/*.md so packets are reviewable in git?",
+    "Do we need a per-agent cap before the team plan exists?"
+  ],
+  "tokenBudget": 2000
+}

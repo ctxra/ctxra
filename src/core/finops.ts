@@ -1,0 +1,964 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  CTXRA_VERSION,
+  PRICING_NOTE,
+  resolvePrice,
+  type BudgetCaps,
+  type CtxraConfig,
+  type LoopGuardSettings,
+  type ModelPrice,
+} from './config.js';
+import { canonicalJson, estimateTokens, isRecord, sha256Hex } from './tokens.js';
+
+export type Action = 'allow' | 'warn' | 'block';
+export type RecordOutcome = 'completed' | 'blocked' | 'error';
+
+export interface DecisionReason {
+  code: string;
+  action: 'warn' | 'block';
+  message: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                              usage normalization                           */
+/* -------------------------------------------------------------------------- */
+
+export interface NormalizedUsage {
+  /** Non-cached prompt tokens (Anthropic `input_tokens`, OpenAI prompt minus cached). */
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  /** true when the provider reported explicit prompt-cache fields. */
+  cacheReported: boolean;
+}
+
+function countOf(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
+  return 0;
+}
+
+/**
+ * Normalize provider usage payloads into one shape.
+ * Understands Anthropic Messages (`input_tokens` / `output_tokens` /
+ * `cache_read_input_tokens` / `cache_creation_input_tokens`) and OpenAI
+ * (`prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens`,
+ * plus the Responses API `input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens`).
+ */
+export function normalizeUsage(raw: unknown): NormalizedUsage {
+  if (!isRecord(raw)) {
+    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheReported: false };
+  }
+  const details = isRecord(raw.prompt_tokens_details)
+    ? raw.prompt_tokens_details
+    : isRecord(raw.input_tokens_details)
+      ? raw.input_tokens_details
+      : undefined;
+
+  const rawInput = raw.input_tokens !== undefined ? countOf(raw.input_tokens) : countOf(raw.prompt_tokens);
+  const output = raw.output_tokens !== undefined ? countOf(raw.output_tokens) : countOf(raw.completion_tokens);
+  const cacheRead = countOf(raw.cache_read_input_tokens ?? details?.cached_tokens ?? raw.cache_read_tokens);
+  const cacheCreation = countOf(raw.cache_creation_input_tokens ?? raw.cache_write_tokens);
+  const cacheReported =
+    raw.cache_read_input_tokens !== undefined ||
+    raw.cache_creation_input_tokens !== undefined ||
+    details?.cached_tokens !== undefined;
+  // OpenAI prompt tokens include cached tokens; Anthropic input_tokens exclude them.
+  const includesCached = raw.prompt_tokens !== undefined || details !== undefined;
+  const inputTokens = includesCached ? Math.max(0, rawInput - cacheRead) : rawInput;
+
+  return { inputTokens, outputTokens: output, cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreation, cacheReported };
+}
+
+export function computeCostUsd(
+  price: ModelPrice,
+  usage: Pick<NormalizedUsage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreationTokens'>,
+): number {
+  return (
+    (usage.inputTokens * price.inputPerMTok +
+      usage.outputTokens * price.outputPerMTok +
+      usage.cacheReadTokens * price.cacheReadPerMTok +
+      usage.cacheCreationTokens * price.cacheWritePerMTok) /
+    1_000_000
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*                             request feature extraction                      */
+/* -------------------------------------------------------------------------- */
+
+const MESSAGE_OVERHEAD_TOKENS = 4;
+
+function extractContentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (content === null || content === undefined) return '';
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      const text = blockToText(block);
+      if (text.length > 0) parts.push(text);
+    }
+    return parts.join('\n');
+  }
+  if (isRecord(content)) return blockToText(content);
+  return String(content);
+}
+
+function blockToText(block: unknown): string {
+  if (typeof block === 'string') return block;
+  if (!isRecord(block)) return block === null || block === undefined ? '' : String(block);
+  const parts: string[] = [];
+  if (typeof block.text === 'string') parts.push(block.text);
+  if (typeof block.thinking === 'string') parts.push(block.thinking);
+  if (typeof block.name === 'string') parts.push(block.name);
+  if (typeof block.arguments === 'string') parts.push(block.arguments);
+  if (block.output !== undefined) parts.push(typeof block.output === 'string' ? block.output : canonicalJson(block.output));
+  if (block.input !== undefined) parts.push(canonicalJson(block.input));
+  if (block.content !== undefined) parts.push(extractContentText(block.content));
+  if (parts.length === 0) return canonicalJson(block);
+  return parts.join(' ');
+}
+
+interface NormalizedMessage {
+  role: string;
+  text: string;
+}
+
+function extractMessages(body: Record<string, unknown>): NormalizedMessage[] {
+  const rawMessages = body.messages;
+  if (Array.isArray(rawMessages)) {
+    return rawMessages.map((message) => {
+      if (!isRecord(message)) {
+        return { role: 'user', text: typeof message === 'string' ? message : canonicalJson(message) };
+      }
+      const role = typeof message.role === 'string' ? message.role : 'unknown';
+      const parts: string[] = [];
+      const text = extractContentText(message.content);
+      if (text.length > 0) parts.push(text);
+      if (typeof message.name === 'string') parts.push(message.name);
+      if (message.tool_calls !== undefined) parts.push(canonicalJson(message.tool_calls));
+      if (message.function_call !== undefined) parts.push(canonicalJson(message.function_call));
+      return { role, text: parts.join('\n') };
+    });
+  }
+
+  // OpenAI Responses API shape: `input` is a string or an array of items.
+  const input = body.input;
+  if (typeof input === 'string') return [{ role: 'user', text: input }];
+  if (Array.isArray(input)) {
+    return input.map((item) => {
+      if (typeof item === 'string') return { role: 'user', text: item };
+      if (!isRecord(item)) return { role: 'user', text: canonicalJson(item) };
+      const role = typeof item.role === 'string' ? item.role : typeof item.type === 'string' ? item.type : 'user';
+      const text = item.content !== undefined ? extractContentText(item.content) : blockToText(item);
+      return { role, text };
+    });
+  }
+  return [];
+}
+
+export interface RequestFeatures {
+  model: string;
+  stream: boolean;
+  /** sha256 of the canonical request body — identical requests share this hash. */
+  requestHash: string;
+  /** sha256 of the last message (the tool call / step being repeated), or null for tiny messages. */
+  stepHash: string | null;
+  /** sha256 of the reusable prefix: model + system + tools + every message except the last one. */
+  prefixHash: string;
+  /** Estimated tokens of the system prompt plus tool schemas. */
+  systemTokens: number;
+  /** Estimated tokens of all messages. */
+  messageTokens: number;
+  /** Estimated tokens that are identical across consecutive turns (system + tools + prior messages). */
+  prefixTokens: number;
+  /** Estimated total prompt tokens (system + tools + messages). */
+  promptTokens: number;
+  maxOutputTokens: number | null;
+  /** Prompt-only preflight cost estimate (what the projected budget check uses). */
+  estimatedInputCostUsd: number;
+  /** Prompt + max_tokens ceiling, when the request declares max_tokens. */
+  estimatedMaxCostUsd: number | null;
+}
+
+export function extractRequestFeatures(body: unknown, config: CtxraConfig): RequestFeatures {
+  const record = isRecord(body) ? body : {};
+  const model = typeof record.model === 'string' && record.model.trim() !== '' ? record.model.trim() : 'unknown';
+
+  const systemRaw = record.system ?? null;
+  const toolsRaw = record.tools ?? null;
+  const messagesRaw = record.messages ?? record.input ?? null;
+
+  const systemText = systemRaw === null ? '' : typeof systemRaw === 'string' ? systemRaw : extractContentText(systemRaw);
+  const toolsText = toolsRaw === null ? '' : canonicalJson(toolsRaw);
+  const systemTokens = estimateTokens(systemText) + estimateTokens(toolsText);
+
+  const messages = extractMessages(record);
+  const messageTokenList = messages.map((m) => estimateTokens(`${m.role}: ${m.text}`) + MESSAGE_OVERHEAD_TOKENS);
+  const messageTokens = messageTokenList.reduce((sum, n) => sum + n, 0);
+
+  const lastIndex = messages.length - 1;
+  const priorMessageTokens = messageTokenList.slice(0, Math.max(0, lastIndex)).reduce((sum, n) => sum + n, 0);
+  const prefixTokens = systemTokens + priorMessageTokens;
+  const promptTokens = systemTokens + messageTokens;
+
+  const lastMessage = lastIndex >= 0 ? messages[lastIndex] : undefined;
+  let stepHash: string | null = null;
+  if (lastMessage) {
+    const normalizedStep = lastMessage.text.replace(/\s+/g, ' ').trim();
+    if (normalizedStep.length >= config.loopGuard.minStepChars) {
+      stepHash = sha256Hex(`step:${model}:${lastMessage.role}:${normalizedStep}`);
+    }
+  }
+
+  const requestHash = sha256Hex(`req:${canonicalJson(record)}`);
+
+  const prefixMessages =
+    messagesRaw === null ? null : Array.isArray(messagesRaw) ? messagesRaw.slice(0, -1) : null;
+  const prefixHash = sha256Hex(
+    `prefix:${canonicalJson({ model, system: systemRaw, tools: toolsRaw, messages: prefixMessages })}`,
+  );
+
+  const maxOutRaw = record.max_tokens ?? record.max_completion_tokens ?? record.max_output_tokens;
+  const maxOutputTokens =
+    typeof maxOutRaw === 'number' && Number.isFinite(maxOutRaw) && maxOutRaw > 0 ? Math.floor(maxOutRaw) : null;
+
+  const { price } = resolvePrice(config, model);
+  const estimatedInputCostUsd = (promptTokens * price.inputPerMTok) / 1_000_000;
+  const estimatedMaxCostUsd =
+    maxOutputTokens === null ? null : estimatedInputCostUsd + (maxOutputTokens * price.outputPerMTok) / 1_000_000;
+
+  return {
+    model,
+    stream: record.stream === true,
+    requestHash,
+    stepHash,
+    prefixHash,
+    systemTokens,
+    messageTokens,
+    prefixTokens,
+    promptTokens,
+    maxOutputTokens,
+    estimatedInputCostUsd,
+    estimatedMaxCostUsd,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  verdicts                                  */
+/* -------------------------------------------------------------------------- */
+
+export interface LoopCheck {
+  action: Action;
+  kind: 'request' | 'step' | null;
+  /** Highest repeat count observed (including the current request). */
+  repeats: number;
+  requestRepeats: number;
+  stepRepeats: number;
+  requestHash: string;
+  stepHash: string | null;
+  warnThreshold: number;
+  blockThreshold: number;
+}
+
+export interface BudgetUsage {
+  dayKey: string;
+  monthKey: string;
+  dayTokens: number;
+  dayCostUsd: number;
+  dayRequests: number;
+  monthTokens: number;
+  monthCostUsd: number;
+  monthRequests: number;
+}
+
+export interface BudgetRatios {
+  dailyTokens: number;
+  monthlyTokens: number;
+  dailyUsd: number;
+  monthlyUsd: number;
+}
+
+export interface BudgetCheck {
+  action: Action;
+  reasons: DecisionReason[];
+  usage: BudgetUsage;
+  projected: { tokens: number; costUsd: number } | null;
+  caps: BudgetCaps;
+  ratios: BudgetRatios;
+}
+
+export interface PreflightResult {
+  action: Action;
+  reasons: DecisionReason[];
+  features: RequestFeatures;
+  loop: LoopCheck;
+  budget: BudgetCheck;
+  now: number;
+}
+
+export interface RecordOptions {
+  /** Raw provider usage object (normalized internally) for completed requests. */
+  usage?: unknown;
+  /** Already-normalized usage (e.g. merged from an SSE stream); wins over `usage`. */
+  normalizedUsage?: NormalizedUsage;
+  outcome: RecordOutcome;
+  httpStatus?: number;
+  now?: number;
+}
+
+export interface UsageRecord {
+  ts: string;
+  dayKey: string;
+  monthKey: string;
+  model: string;
+  outcome: RecordOutcome;
+  action: Action;
+  httpStatus?: number;
+  tokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  cacheReported: boolean;
+  costUsd: number;
+  cacheHitRatio: number | null;
+  loopAction: Action;
+  loopRepeats: number;
+  duplicatePrefix: boolean;
+  prefixTokens: number;
+  promptTokensEst: number;
+  requestHash: string;
+  prefixHash: string;
+}
+
+export interface ModelUsage {
+  requests: number;
+  tokens: number;
+  costUsd: number;
+}
+
+export interface FinOpsSnapshot {
+  service: 'ctxra';
+  version: string;
+  now: string;
+  requestStats: { total: number; completed: number; blocked: number; errors: number; warned: number };
+  tokens: { input: number; output: number; cacheRead: number; cacheCreation: number; total: number };
+  costUsd: number;
+  cache: {
+    reported: boolean;
+    reportedRequests: number;
+    hitRatio: number | null;
+    readTokens: number;
+    creationTokens: number;
+    estimatedHitRatio: number;
+    estimatedReadTokens: number;
+    estimatedCreationTokens: number;
+  };
+  duplicateContext: { prefixTokens: number; duplicateTokens: number; duplicateRatio: number; repeatedRequests: number };
+  loops: { detected: number; warned: number; blocked: number };
+  budget: {
+    action: Action;
+    reasons: DecisionReason[];
+    usage: BudgetUsage;
+    caps: BudgetCaps;
+    ratios: BudgetRatios;
+  };
+  byModel: Record<string, ModelUsage>;
+  pricing: { note: string; models: string[] };
+}
+
+export interface FinOpsEngineOptions {
+  config: CtxraConfig;
+  /** Base for resolving relative dataDir / ledgerFile paths (default: process.cwd()). */
+  cwd?: string;
+  dataDir?: string;
+  ledgerFile?: string;
+  now?: () => number;
+  /** Set false to keep everything in memory (useful for `ctxra metrics` on a ledger). */
+  persist?: boolean;
+  onError?: (error: unknown, context: string) => void;
+}
+
+/** Local-time day key, e.g. `2026-12-30`. Caps reset at local midnight. */
+export function dayKeyOf(when: number | Date): string {
+  const d = new Date(when);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Local-time month key, e.g. `2026-12`. */
+export function monthKeyOf(when: number | Date): string {
+  const d = new Date(when);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function ratioOf(used: number, cap: number): number {
+  if (cap <= 0) return used > 0 ? Number.POSITIVE_INFINITY : 0;
+  return used / cap;
+}
+
+function fmtAmount(isUsd: boolean, value: number): string {
+  if (isUsd) return `$${value >= 1 ? value.toFixed(2) : value.toFixed(4)}`;
+  return `${Math.round(value).toLocaleString('en-US')} tok`;
+}
+
+const PREFIX_TTL_MS = 30 * 60_000;
+const MAX_SEEN_PREFIXES = 1000;
+
+interface LoopEntry {
+  at: number;
+  requestHash: string;
+  stepHash: string | null;
+}
+
+interface Bucket {
+  key: string;
+  tokens: number;
+  costUsd: number;
+  requests: number;
+}
+
+interface Totals {
+  requests: number;
+  completed: number;
+  blocked: number;
+  errors: number;
+  warned: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  tokens: number;
+  costUsd: number;
+  reportedCacheRequests: number;
+  reportedPromptTokens: number;
+  reportedCacheReadTokens: number;
+  reportedCacheCreationTokens: number;
+  estimatedCacheReadTokens: number;
+  estimatedCacheCreationTokens: number;
+  prefixTokens: number;
+  duplicateContextTokens: number;
+  repeatedPrefixRequests: number;
+  loopsDetected: number;
+  loopsWarned: number;
+  loopsBlocked: number;
+}
+
+function emptyTotals(): Totals {
+  return {
+    requests: 0,
+    completed: 0,
+    blocked: 0,
+    errors: 0,
+    warned: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    tokens: 0,
+    costUsd: 0,
+    reportedCacheRequests: 0,
+    reportedPromptTokens: 0,
+    reportedCacheReadTokens: 0,
+    reportedCacheCreationTokens: 0,
+    estimatedCacheReadTokens: 0,
+    estimatedCacheCreationTokens: 0,
+    prefixTokens: 0,
+    duplicateContextTokens: 0,
+    repeatedPrefixRequests: 0,
+    loopsDetected: 0,
+    loopsWarned: 0,
+    loopsBlocked: 0,
+  };
+}
+
+function numOrZero(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function parseUsageRecord(raw: unknown): UsageRecord | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.ts !== 'string') return null;
+  const tsMs = Date.parse(raw.ts);
+  if (!Number.isFinite(tsMs)) return null;
+  const outcome: RecordOutcome =
+    raw.outcome === 'blocked' ? 'blocked' : raw.outcome === 'error' ? 'error' : 'completed';
+  const action: Action = raw.action === 'block' ? 'block' : raw.action === 'warn' ? 'warn' : 'allow';
+  const loopAction: Action = raw.loopAction === 'block' ? 'block' : raw.loopAction === 'warn' ? 'warn' : 'allow';
+  const inputTokens = numOrZero(raw.inputTokens);
+  const outputTokens = numOrZero(raw.outputTokens);
+  const cacheReadTokens = numOrZero(raw.cacheReadTokens);
+  const cacheCreationTokens = numOrZero(raw.cacheCreationTokens);
+  return {
+    ts: raw.ts,
+    dayKey: typeof raw.dayKey === 'string' ? raw.dayKey : dayKeyOf(tsMs),
+    monthKey: typeof raw.monthKey === 'string' ? raw.monthKey : monthKeyOf(tsMs),
+    model: typeof raw.model === 'string' && raw.model !== '' ? raw.model : 'unknown',
+    outcome,
+    action,
+    httpStatus: typeof raw.httpStatus === 'number' ? raw.httpStatus : undefined,
+    tokens: numOrZero(raw.tokens),
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    cacheReported: raw.cacheReported === true,
+    costUsd: numOrZero(raw.costUsd),
+    cacheHitRatio: typeof raw.cacheHitRatio === 'number' ? raw.cacheHitRatio : null,
+    loopAction,
+    loopRepeats: numOrZero(raw.loopRepeats),
+    duplicatePrefix: raw.duplicatePrefix === true,
+    prefixTokens: numOrZero(raw.prefixTokens),
+    promptTokensEst: numOrZero(raw.promptTokensEst),
+    requestHash: typeof raw.requestHash === 'string' ? raw.requestHash : '',
+    prefixHash: typeof raw.prefixHash === 'string' ? raw.prefixHash : '',
+  };
+}
+
+/**
+ * Layer A — token FinOps engine.
+ *
+ * Stateful but dependency-free: a rolling loop window in memory, a prefix map
+ * for duplicate-context / cache estimates, and an append-only JSONL ledger
+ * (no prompts, no responses — only hashes, token counts, and costs).
+ */
+export class FinOpsEngine {
+  readonly config: CtxraConfig;
+  readonly dataDir: string;
+  readonly ledgerPath: string;
+
+  private readonly clock: () => number;
+  private readonly persist: boolean;
+  private readonly onError: (error: unknown, context: string) => void;
+
+  private day: Bucket;
+  private month: Bucket;
+  private totals: Totals;
+  private byModel: Record<string, ModelUsage>;
+  private loopWindow: LoopEntry[];
+  private seenPrefixes: Map<string, number>;
+
+  constructor(options: FinOpsEngineOptions) {
+    this.config = options.config;
+    const cwd = options.cwd ?? process.cwd();
+    this.dataDir = path.resolve(cwd, options.dataDir ?? options.config.dataDir);
+    this.ledgerPath = options.ledgerFile
+      ? path.resolve(cwd, options.ledgerFile)
+      : path.join(this.dataDir, 'usage.jsonl');
+    this.clock = options.now ?? Date.now;
+    this.persist = options.persist ?? true;
+    this.onError = options.onError ?? (() => {});
+
+    const nowTs = this.clock();
+    this.day = { key: dayKeyOf(nowTs), tokens: 0, costUsd: 0, requests: 0 };
+    this.month = { key: monthKeyOf(nowTs), tokens: 0, costUsd: 0, requests: 0 };
+    this.totals = emptyTotals();
+    this.byModel = {};
+    this.loopWindow = [];
+    this.seenPrefixes = new Map();
+
+    this.loadLedger();
+  }
+
+  /* ----------------------------- preflight ----------------------------- */
+
+  /**
+   * Evaluate a request before it is sent upstream: updates the loop window,
+   * projects usage against the budget caps, and returns allow / warn / block
+   * with human-readable reasons.
+   */
+  preflight(body: unknown): PreflightResult {
+    const now = this.clock();
+    this.rollPeriods(now);
+
+    const features = extractRequestFeatures(body, this.config);
+    const loop = this.checkLoop(features, now);
+    const budget = this.evaluateBudget(now, {
+      tokens: features.promptTokens,
+      costUsd: features.estimatedInputCostUsd,
+    });
+
+    const reasons: DecisionReason[] = [];
+    if (loop.action !== 'allow' && loop.kind !== null) {
+      const noun = loop.kind === 'step' ? 'tool call / step' : 'request';
+      reasons.push({
+        code: loop.kind === 'step' ? 'loop_step_repeat' : 'loop_request_repeat',
+        action: loop.action,
+        message:
+          loop.action === 'block'
+            ? `Identical ${noun} repeated ${loop.repeats} times within the loop window — blocked to stop a runaway loop`
+            : `Identical ${noun} repeated ${loop.repeats} times within the loop window`,
+      });
+    }
+    reasons.push(...budget.reasons);
+
+    const action: Action = reasons.some((r) => r.action === 'block')
+      ? 'block'
+      : reasons.some((r) => r.action === 'warn')
+        ? 'warn'
+        : 'allow';
+
+    return { action, reasons, features, loop, budget, now };
+  }
+
+  private checkLoop(features: RequestFeatures, now: number): LoopCheck {
+    const cfg: LoopGuardSettings = this.config.loopGuard;
+    const base: LoopCheck = {
+      action: 'allow',
+      kind: null,
+      repeats: 1,
+      requestRepeats: 1,
+      stepRepeats: 0,
+      requestHash: features.requestHash,
+      stepHash: features.stepHash,
+      warnThreshold: cfg.repeatThreshold,
+      blockThreshold: cfg.blockThreshold,
+    };
+    if (!cfg.enabled) return base;
+
+    this.loopWindow = this.loopWindow.filter((entry) => now - entry.at <= cfg.ttlMs).slice(-cfg.windowSize);
+
+    let requestMatches = 0;
+    let stepMatches = 0;
+    for (const entry of this.loopWindow) {
+      if (entry.requestHash === features.requestHash) requestMatches += 1;
+      if (features.stepHash !== null && entry.stepHash === features.stepHash) stepMatches += 1;
+    }
+    const requestRepeats = requestMatches + 1;
+    const stepRepeats = features.stepHash === null ? 0 : stepMatches + 1;
+
+    this.loopWindow.push({ at: now, requestHash: features.requestHash, stepHash: features.stepHash });
+    if (this.loopWindow.length > cfg.windowSize) this.loopWindow = this.loopWindow.slice(-cfg.windowSize);
+
+    let kind: 'request' | 'step' | null = null;
+    let repeats = 1;
+    if (requestRepeats >= cfg.repeatThreshold || stepRepeats >= cfg.repeatThreshold) {
+      kind = stepRepeats > requestRepeats ? 'step' : 'request';
+      repeats = Math.max(requestRepeats, stepRepeats);
+    }
+
+    let action: Action = 'allow';
+    if (repeats >= cfg.blockThreshold) action = 'block';
+    else if (repeats >= cfg.repeatThreshold) action = 'warn';
+
+    return { ...base, action, kind, repeats, requestRepeats, stepRepeats };
+  }
+
+  /** Evaluate current usage (optionally plus a projection) against the caps. */
+  private evaluateBudget(now: number, projected: { tokens: number; costUsd: number } | null): BudgetCheck {
+    this.rollPeriods(now);
+    const caps = this.config.budgets;
+    const proj = projected ?? { tokens: 0, costUsd: 0 };
+
+    const dayTokens = this.day.tokens + proj.tokens;
+    const monthTokens = this.month.tokens + proj.tokens;
+    const dayUsd = this.day.costUsd + proj.costUsd;
+    const monthUsd = this.month.costUsd + proj.costUsd;
+
+    const ratios: BudgetRatios = {
+      dailyTokens: ratioOf(dayTokens, caps.dailyTokens),
+      monthlyTokens: ratioOf(monthTokens, caps.monthlyTokens),
+      dailyUsd: ratioOf(dayUsd, caps.dailyUsd),
+      monthlyUsd: ratioOf(monthUsd, caps.monthlyUsd),
+    };
+
+    const dims: Array<{
+      key: keyof BudgetRatios;
+      code: string;
+      label: string;
+      used: number;
+      cap: number;
+      isUsd: boolean;
+    }> = [
+      { key: 'dailyTokens', code: 'daily_tokens_cap', label: 'daily token', used: dayTokens, cap: caps.dailyTokens, isUsd: false },
+      { key: 'monthlyTokens', code: 'monthly_tokens_cap', label: 'monthly token', used: monthTokens, cap: caps.monthlyTokens, isUsd: false },
+      { key: 'dailyUsd', code: 'daily_usd_cap', label: 'daily USD', used: dayUsd, cap: caps.dailyUsd, isUsd: true },
+      { key: 'monthlyUsd', code: 'monthly_usd_cap', label: 'monthly USD', used: monthUsd, cap: caps.monthlyUsd, isUsd: true },
+    ];
+
+    const reasons: DecisionReason[] = [];
+    for (const dim of dims) {
+      if (dim.used > dim.cap) {
+        reasons.push({
+          code: dim.code,
+          action: 'block',
+          message: `${dim.label} cap reached: ${fmtAmount(dim.isUsd, dim.used)} would exceed the ${fmtAmount(dim.isUsd, dim.cap)} cap`,
+        });
+      } else if (ratios[dim.key] >= caps.warnRatio) {
+        reasons.push({
+          code: dim.code,
+          action: 'warn',
+          message: `${dim.label} budget at ${(ratios[dim.key] * 100).toFixed(0)}% (${fmtAmount(dim.isUsd, dim.used)} / ${fmtAmount(dim.isUsd, dim.cap)})`,
+        });
+      }
+    }
+
+    const action: Action = reasons.some((r) => r.action === 'block')
+      ? 'block'
+      : reasons.some((r) => r.action === 'warn')
+        ? 'warn'
+        : 'allow';
+
+    return {
+      action,
+      reasons,
+      usage: {
+        dayKey: this.day.key,
+        monthKey: this.month.key,
+        dayTokens: this.day.tokens,
+        dayCostUsd: this.day.costUsd,
+        dayRequests: this.day.requests,
+        monthTokens: this.month.tokens,
+        monthCostUsd: this.month.costUsd,
+        monthRequests: this.month.requests,
+      },
+      projected,
+      caps,
+      ratios,
+    };
+  }
+
+  /* ------------------------------- record ------------------------------- */
+
+  /**
+   * Record the outcome of a request that went through `preflight`, update the
+   * aggregates, and append one line to the JSONL ledger.
+   */
+  record(decision: PreflightResult, options: RecordOptions): UsageRecord {
+    const now = options.now ?? this.clock();
+    this.rollPeriods(now);
+
+    const features = decision.features;
+    const { price } = resolvePrice(this.config, features.model);
+    const usage: NormalizedUsage =
+      options.outcome === 'completed'
+        ? (options.normalizedUsage ?? normalizeUsage(options.usage))
+        : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheReported: false };
+
+    const costUsd = computeCostUsd(price, usage);
+    const tokens = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
+
+    const reportedPrompt = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
+    const cacheHitRatio = usage.cacheReported && reportedPrompt > 0 ? usage.cacheReadTokens / reportedPrompt : null;
+
+    let duplicatePrefix = false;
+    let prefixTokens = 0;
+    if (options.outcome === 'completed' && features.prefixTokens > 0) {
+      prefixTokens = features.prefixTokens;
+      const seenAt = this.seenPrefixes.get(features.prefixHash);
+      duplicatePrefix = seenAt !== undefined && now - seenAt <= PREFIX_TTL_MS;
+      this.seenPrefixes.delete(features.prefixHash);
+      this.seenPrefixes.set(features.prefixHash, now);
+      while (this.seenPrefixes.size > MAX_SEEN_PREFIXES) {
+        const oldest = this.seenPrefixes.keys().next();
+        if (oldest.done === true) break;
+        this.seenPrefixes.delete(oldest.value);
+      }
+    }
+
+    const record: UsageRecord = {
+      ts: new Date(now).toISOString(),
+      dayKey: dayKeyOf(now),
+      monthKey: monthKeyOf(now),
+      model: features.model,
+      outcome: options.outcome,
+      action: decision.action,
+      httpStatus: options.httpStatus,
+      tokens,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheCreationTokens: usage.cacheCreationTokens,
+      cacheReported: usage.cacheReported,
+      costUsd: Number(costUsd.toFixed(10)),
+      cacheHitRatio,
+      loopAction: decision.loop.action,
+      loopRepeats: decision.loop.repeats,
+      duplicatePrefix,
+      prefixTokens,
+      promptTokensEst: features.promptTokens,
+      requestHash: features.requestHash,
+      prefixHash: features.prefixHash,
+    };
+
+    this.accumulate(record);
+    if (this.persist) this.appendLedger(record);
+    return record;
+  }
+
+  private accumulate(record: UsageRecord): void {
+    const t = this.totals;
+    t.requests += 1;
+    if (record.outcome === 'blocked') t.blocked += 1;
+    else if (record.outcome === 'error') t.errors += 1;
+    else t.completed += 1;
+    if (record.action === 'warn' && record.outcome !== 'blocked') t.warned += 1;
+
+    t.inputTokens += record.inputTokens;
+    t.outputTokens += record.outputTokens;
+    t.cacheReadTokens += record.cacheReadTokens;
+    t.cacheCreationTokens += record.cacheCreationTokens;
+    t.tokens += record.tokens;
+    t.costUsd += record.costUsd;
+
+    if (record.cacheReported) {
+      t.reportedCacheRequests += 1;
+      t.reportedCacheReadTokens += record.cacheReadTokens;
+      t.reportedCacheCreationTokens += record.cacheCreationTokens;
+      t.reportedPromptTokens += record.inputTokens + record.cacheReadTokens + record.cacheCreationTokens;
+    }
+
+    if (record.prefixTokens > 0) {
+      t.prefixTokens += record.prefixTokens;
+      if (record.duplicatePrefix) {
+        t.duplicateContextTokens += record.prefixTokens;
+        t.repeatedPrefixRequests += 1;
+        t.estimatedCacheReadTokens += record.prefixTokens;
+      } else {
+        t.estimatedCacheCreationTokens += record.prefixTokens;
+      }
+    }
+
+    if (record.loopAction === 'warn') {
+      t.loopsDetected += 1;
+      t.loopsWarned += 1;
+    } else if (record.loopAction === 'block') {
+      t.loopsDetected += 1;
+      t.loopsBlocked += 1;
+    }
+
+    if (record.dayKey === this.day.key) {
+      this.day.tokens += record.tokens;
+      this.day.costUsd += record.costUsd;
+      this.day.requests += 1;
+    }
+    if (record.monthKey === this.month.key) {
+      this.month.tokens += record.tokens;
+      this.month.costUsd += record.costUsd;
+      this.month.requests += 1;
+    }
+
+    const model = this.byModel[record.model] ?? { requests: 0, tokens: 0, costUsd: 0 };
+    model.requests += 1;
+    model.tokens += record.tokens;
+    model.costUsd += record.costUsd;
+    this.byModel[record.model] = model;
+  }
+
+  private appendLedger(record: UsageRecord): void {
+    try {
+      fs.mkdirSync(path.dirname(this.ledgerPath), { recursive: true });
+      fs.appendFileSync(this.ledgerPath, `${JSON.stringify(record)}\n`, 'utf8');
+    } catch (error) {
+      this.onError(error, `append ledger ${this.ledgerPath}`);
+    }
+  }
+
+  private loadLedger(): void {
+    let raw: string;
+    try {
+      if (!fs.existsSync(this.ledgerPath)) return;
+      raw = fs.readFileSync(this.ledgerPath, 'utf8');
+    } catch (error) {
+      this.onError(error, `read ledger ${this.ledgerPath}`);
+      return;
+    }
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed === '') continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue; // skip a torn line rather than failing the whole engine
+      }
+      const record = parseUsageRecord(parsed);
+      if (!record) continue;
+      this.accumulate(record);
+      if (record.outcome === 'completed' && record.prefixTokens > 0 && record.prefixHash !== '') {
+        const tsMs = Date.parse(record.ts);
+        this.seenPrefixes.delete(record.prefixHash);
+        this.seenPrefixes.set(record.prefixHash, Number.isFinite(tsMs) ? tsMs : 0);
+      }
+    }
+  }
+
+  private rollPeriods(nowTs: number): void {
+    const dayKey = dayKeyOf(nowTs);
+    if (dayKey !== this.day.key) this.day = { key: dayKey, tokens: 0, costUsd: 0, requests: 0 };
+    const monthKey = monthKeyOf(nowTs);
+    if (monthKey !== this.month.key) this.month = { key: monthKey, tokens: 0, costUsd: 0, requests: 0 };
+  }
+
+  /* ------------------------------ snapshot ------------------------------ */
+
+  /** Current budget verdict without any projection (what the dashboard shows). */
+  budgetStatus(): BudgetCheck {
+    return this.evaluateBudget(this.clock(), null);
+  }
+
+  snapshot(): FinOpsSnapshot {
+    const now = this.clock();
+    this.rollPeriods(now);
+    const budget = this.evaluateBudget(now, null);
+    const t = this.totals;
+
+    const reportedPrompt = t.reportedPromptTokens;
+    const hitRatio =
+      t.reportedCacheRequests > 0 && reportedPrompt > 0 ? t.reportedCacheReadTokens / reportedPrompt : null;
+    const estimatedTotal = t.estimatedCacheReadTokens + t.estimatedCacheCreationTokens;
+    const estimatedHitRatio = estimatedTotal > 0 ? t.estimatedCacheReadTokens / estimatedTotal : 0;
+    const duplicateRatio = t.prefixTokens > 0 ? t.duplicateContextTokens / t.prefixTokens : 0;
+
+    const byModel: Record<string, ModelUsage> = {};
+    for (const [model, usage] of Object.entries(this.byModel)) byModel[model] = { ...usage };
+
+    return {
+      service: 'ctxra',
+      version: CTXRA_VERSION,
+      now: new Date(now).toISOString(),
+      requestStats: {
+        total: t.requests,
+        completed: t.completed,
+        blocked: t.blocked,
+        errors: t.errors,
+        warned: t.warned,
+      },
+      tokens: {
+        input: t.inputTokens,
+        output: t.outputTokens,
+        cacheRead: t.cacheReadTokens,
+        cacheCreation: t.cacheCreationTokens,
+        total: t.tokens,
+      },
+      costUsd: t.costUsd,
+      cache: {
+        reported: t.reportedCacheRequests > 0,
+        reportedRequests: t.reportedCacheRequests,
+        hitRatio,
+        readTokens: t.reportedCacheReadTokens,
+        creationTokens: t.reportedCacheCreationTokens,
+        estimatedHitRatio,
+        estimatedReadTokens: t.estimatedCacheReadTokens,
+        estimatedCreationTokens: t.estimatedCacheCreationTokens,
+      },
+      duplicateContext: {
+        prefixTokens: t.prefixTokens,
+        duplicateTokens: t.duplicateContextTokens,
+        duplicateRatio,
+        repeatedRequests: t.repeatedPrefixRequests,
+      },
+      loops: { detected: t.loopsDetected, warned: t.loopsWarned, blocked: t.loopsBlocked },
+      budget: {
+        action: budget.action,
+        reasons: budget.reasons,
+        usage: budget.usage,
+        caps: budget.caps,
+        ratios: budget.ratios,
+      },
+      byModel,
+      pricing: { note: PRICING_NOTE, models: Object.keys(this.config.prices) },
+    };
+  }
+}
