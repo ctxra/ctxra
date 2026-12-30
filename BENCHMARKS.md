@@ -2,6 +2,102 @@
 
 Every number here was measured. Each section says what was measured, under which conditions, and how to repeat it.
 
+## Before and after: replaying sessions through the proxy
+
+`benchmarks/run_replay.py` sends every request of a session twice to a local stand-in provider: directly, and through `ctxra proxy`. No API is called. The script stops with an error if the proxy changes a response or meters a different cost than the provider served.
+
+### 5 real Claude Code session(s)
+
+| Condition | Value |
+| --- | --- |
+| Token numbers | recorded by the provider |
+| Models | claude-opus-5-5, claude-opus-5-6 |
+| User turns / requests | 47 / 820 |
+| Request size | median 279 KB, max 607 KB |
+| Date | 2026-12-30 |
+| Hardware | Apple M5, 10 cores, macOS 26.6 |
+
+|  | Direct | Through Ctxra |
+| --- | --- | --- |
+| Requests sent to the provider | 820 | 820 |
+| Uncached input tokens | 1,646 | 1,646 |
+| Cache-write tokens | 3,255,086 | 3,255,086 |
+| Cache-read tokens | 174,106,380 | 174,106,380 |
+| Output tokens | 766,626 | 766,626 |
+| Cost at API list prices | $76.20 | $76.20 |
+
+| Guard | Count |
+| --- | --- |
+| Requests identical to an earlier one | 0 |
+| Warned | 1 |
+| Blocked by the loop guard | 0 |
+| Later steps of the stopped turn that were never sent | 0 |
+
+| Latency (2460 pairs, 3 passes) | p50 | p95 | p99 |
+| --- | --- | --- | --- |
+| Direct | 0.15 ms | 0.24 ms | 0.37 ms |
+| Through Ctxra | 2.26 ms | 4.86 ms | 6.35 ms |
+| **Added by Ctxra** | 2.10 ms | 4.64 ms | 5.79 ms |
+
+**On these real sessions Ctxra saved nothing: $76.20 before and after.** The proxy forwards requests unchanged and only stops loops, and these sessions had none. What it adds is visibility, caps and about 2 ms per request.
+
+The five sessions are the most recent ones with 100 to 300 responses from one developer's personal projects, chosen by that rule before measuring. The logs stay private. Replay your own (1 to 5 files):
+
+```bash
+cargo build --release --manifest-path engine/Cargo.toml
+python3 benchmarks/run_replay.py --claude-log ~/.claude/projects/<folder>/<session>.jsonl
+```
+
+All text from the logs is replaced by filler of the same length before anything is sent, so prompts, code and secrets never leave the script.
+
+### Scripted session
+
+| Condition | Value |
+| --- | --- |
+| Token numbers | **simulated** from text sizes, not measured |
+| Models | claude-opus-5-5 |
+| User turns / requests | 5 / 33 |
+| Request size | median 96 KB, max 112 KB |
+| Date | 2026-12-30 |
+| Hardware | Apple M5, 10 cores, macOS 26.6 |
+
+|  | Direct | Through Ctxra |
+| --- | --- | --- |
+| Requests sent to the provider | 33 | 22 |
+| Uncached input tokens | 0 | 0 |
+| Cache-write tokens | 28,692 | 25,777 |
+| Cache-read tokens | 700,228 | 405,186 |
+| Output tokens | 2,350 | 1,975 |
+| Cost at API list prices | $0.4166 | $0.3268 |
+
+| Guard | Count |
+| --- | --- |
+| Requests identical to an earlier one | 2 |
+| Warned | 4 |
+| Blocked by the loop guard | 1 |
+| Later steps of the stopped turn that were never sent | 10 |
+
+| Latency (66 pairs, 3 passes) | p50 | p95 | p99 |
+| --- | --- | --- | --- |
+| Direct | 0.14 ms | 0.29 ms | 0.31 ms |
+| Through Ctxra | 0.82 ms | 1.17 ms | 1.19 ms |
+| **Added by Ctxra** | 0.67 ms | 0.90 ms | 0.96 ms |
+
+**The cost difference in the scripted session is not a savings claim.** The script contains an agent that repeats one failing call 15 times. Ctxra stops it at the fifth identical result, so the difference depends only on how long the script lets the loop run. It shows that the guard works while re-running tests, retrying after an error and editing several files are not blocked.
+
+```bash
+python3 benchmarks/run_replay.py
+```
+
+### Limits of the replay
+
+- The system prompt and tool definitions are not in Claude Code's logs, so real requests are larger than the replayed ones.
+- Subagent requests and failed requests are left out of the log replay.
+- Requests run back to back. Real sessions spread over hours, so the loop guard's 10-minute window sees more repeats here than in real use.
+- When the guard blocks a request, the replay assumes the agent stops until the next user prompt.
+- Latency is measured on one computer over loopback with an instant provider. It shows what the proxy adds, not what you wait for a model.
+- OpenAI session logs are not supported yet.
+
 ## Baseline: what real Claude Code sessions cost
 
 This is spend **without** any saving from Ctxra. The proxy forwards requests unchanged today, so running these sessions through it would cost the same. Later features are compared with this baseline.
@@ -10,7 +106,7 @@ This is spend **without** any saving from Ctxra. The proxy forwards requests unc
 
 ```bash
 npm install && npm run build
-node bench/claude-code-logs.mjs --until 2026-12-30T12:00:00Z ~/.claude/projects/<folder>...
+node benchmarks/claude-code-logs.mjs --until 2026-12-30T12:00:00Z ~/.claude/projects/<folder>...
 ```
 
 The same logs and the same `--until` always give the same numbers. The script calls no API and prints totals only.

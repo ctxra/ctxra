@@ -4,7 +4,7 @@
 // totals only: no prompt, file name, path or session id leaves this script.
 //
 //   npm run build
-//   node bench/claude-code-logs.mjs [--until 2026-12-30T00:00:00Z] [--json] ~/.claude/projects/<folder>...
+//   node benchmarks/claude-code-logs.mjs [--until 2026-12-30T00:00:00Z] [--json] ~/.claude/projects/<folder>...
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -23,7 +23,7 @@ const { values, positionals } = parseArgs({
 });
 const until = values.until === undefined ? Number.POSITIVE_INFINITY : Date.parse(values.until);
 if (positionals.length === 0 || Number.isNaN(until)) {
-  console.error('Usage: node bench/claude-code-logs.mjs [--until <ISO time>] [--json] <log folder>...');
+  console.error('Usage: node benchmarks/claude-code-logs.mjs [--until <ISO time>] [--json] <log folder>...');
   process.exit(1);
 }
 

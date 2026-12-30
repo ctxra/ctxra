@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-const SCRIPT = path.resolve('bench', 'claude-code-logs.mjs');
+const SCRIPT = path.resolve('benchmarks', 'claude-code-logs.mjs');
 
 function run(folder: string, ...args: string[]): string {
   return execFileSync(process.execPath, [SCRIPT, ...args, folder], { encoding: 'utf8' });
@@ -95,4 +95,35 @@ test('bench: --until leaves later responses out', () => {
   const report = JSON.parse(run(writeLogs(), '--json', '--until', '2026-12-01T01:00:00Z'));
   assert.equal(report.conditions.responses, 3);
   assert.equal(report.idleRewrites.times, 0);
+});
+
+const REPLAY = path.resolve('benchmarks', 'run_replay.py');
+const python = spawnSync('python3', ['--version']).status === 0;
+
+test('replay: the scripted loop is stopped and metering matches what the provider served', { skip: !python }, () => {
+  // The script itself fails when the proxy changes a response or meters a different cost.
+  const text = execFileSync('python3', [REPLAY, '--proxy', path.resolve('dist', 'cli.js'), '--repeat', '1'], { encoding: 'utf8' });
+  assert.match(text, /\| Requests sent to the provider \| 33 \| 22 \|/);
+  assert.match(text, /\| Blocked by the loop guard \| 1 \|/);
+  assert.match(text, /\*\*simulated\*\*/);
+});
+
+test('replay: no text from a session log is sent, and repeats stay repeats', { skip: !python }, () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-replay-')), 'session.jsonl');
+  const tool = (id: string) => [
+    { type: 'assistant', message: { id: `m-${id}`, model: 'claude-opus-5-5', usage: { output_tokens: 5 }, content: [{ type: 'thinking', thinking: 'SECRET 비밀' }, { type: 'tool_use', id, name: 'SECRET', input: { SECRET: 'SECRET' } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: 'SECRET 비밀' }] }, { type: 'image', source: { data: 'SECRET' } }] } },
+  ];
+  const rows = [{ type: 'user', message: { content: 'SECRET 비밀' } }, ...tool('t1'), ...tool('t2'), { type: 'assistant', message: { id: 'end', model: 'claude-opus-5-5', usage: { output_tokens: 7 }, content: [] } }];
+  fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n'));
+  const code = 'import sys; sys.path.insert(0, sys.argv[1]); import run_replay as r; q = r.load_claude_log(sys.argv[2]); print(len(q)); print(q[-1].body.decode())';
+  const [count, last] = execFileSync('python3', ['-B', '-c', code, path.dirname(REPLAY), file], { encoding: 'utf8' }).split('\n');
+  assert.equal(count, '3');
+  assert.doesNotMatch(last ?? '', /SECRET|비밀/);
+  const results = (JSON.parse(last ?? '{}').messages as Array<{ content: Array<{ type: string; content?: string }> }>)
+    .flatMap((m) => m.content)
+    .filter((b) => b.type === 'tool_result');
+  assert.equal(results.length, 2);
+  assert.equal(results[0]?.content, results[1]?.content);
+  assert.equal(results[0]?.content?.length, 'SECRET 비밀'.length);
 });
