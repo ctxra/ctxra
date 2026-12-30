@@ -59,14 +59,14 @@ export function normalizeUsage(raw: unknown): NormalizedUsage {
   const rawInput = raw.input_tokens !== undefined ? countOf(raw.input_tokens) : countOf(raw.prompt_tokens);
   const output = raw.output_tokens !== undefined ? countOf(raw.output_tokens) : countOf(raw.completion_tokens);
   const cacheRead = countOf(raw.cache_read_input_tokens ?? details?.cached_tokens ?? raw.cache_read_tokens);
-  const cacheCreation = countOf(raw.cache_creation_input_tokens ?? raw.cache_write_tokens);
+  const cacheCreation = countOf(raw.cache_creation_input_tokens ?? details?.cache_write_tokens ?? raw.cache_write_tokens);
   const cacheReported =
     raw.cache_read_input_tokens !== undefined ||
     raw.cache_creation_input_tokens !== undefined ||
     details?.cached_tokens !== undefined;
-  // OpenAI prompt tokens include cached tokens; Anthropic input_tokens exclude them.
+  // OpenAI prompt tokens include cache reads and writes; Anthropic input_tokens exclude them.
   const includesCached = raw.prompt_tokens !== undefined || details !== undefined;
-  const inputTokens = includesCached ? Math.max(0, rawInput - cacheRead) : rawInput;
+  const inputTokens = includesCached ? Math.max(0, rawInput - cacheRead - countOf(details?.cache_write_tokens)) : rawInput;
 
   return { inputTokens, outputTokens: output, cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreation, cacheReported };
 }
@@ -75,11 +75,13 @@ export function computeCostUsd(
   price: ModelPrice,
   usage: Pick<NormalizedUsage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreationTokens'>,
 ): number {
+  const promptTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
+  const rates = price.longContext && promptTokens > price.longContext.overPromptTokens ? price.longContext : price;
   return (
-    (usage.inputTokens * price.inputPerMTok +
-      usage.outputTokens * price.outputPerMTok +
-      usage.cacheReadTokens * price.cacheReadPerMTok +
-      usage.cacheCreationTokens * price.cacheWritePerMTok) /
+    (usage.inputTokens * rates.inputPerMTok +
+      usage.outputTokens * rates.outputPerMTok +
+      usage.cacheReadTokens * rates.cacheReadPerMTok +
+      usage.cacheCreationTokens * rates.cacheWritePerMTok) /
     1_000_000
   );
 }
@@ -158,13 +160,65 @@ function extractMessages(body: Record<string, unknown>): NormalizedMessage[] {
   return [];
 }
 
+/** Tool calls and their results that belong together: one step of an agent. */
+interface ToolStep {
+  calls: unknown[];
+  results: string[];
+}
+
+/**
+ * The tool steps at the end of the conversation, oldest first. Empty unless the
+ * request ends with a tool result; a plain user message starts over. Ids are left
+ * out, so the same call with the same result is the same step.
+ */
+function trailingToolSteps(body: Record<string, unknown>): ToolStep[] {
+  const items = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : [];
+  let steps: ToolStep[] = [];
+  let current: ToolStep = { calls: [], results: [] };
+  const call = (name: unknown, input: unknown): void => {
+    if (current.results.length > 0) {
+      steps.push(current);
+      current = { calls: [], results: [] };
+    }
+    current.calls.push([name ?? null, input ?? null]);
+  };
+
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    const type = typeof item.type === 'string' ? item.type : '';
+    if (item.role === 'tool' || type.endsWith('_call_output')) {
+      current.results.push(extractContentText(item.content ?? item.output));
+      continue;
+    }
+    if (type.endsWith('_call')) {
+      call(item.name ?? type, item.arguments ?? item.input ?? item.action);
+      continue;
+    }
+    const blocks = Array.isArray(item.content) ? item.content.filter(isRecord) : [];
+    const results = blocks.filter((block) => block.type === 'tool_result');
+    if (item.role === 'user' && results.length === 0) {
+      steps = [];
+      current = { calls: [], results: [] };
+      continue;
+    }
+    for (const block of results) current.results.push(extractContentText(block.content));
+    for (const block of blocks) if (block.type === 'tool_use') call(block.name, block.input);
+    if (Array.isArray(item.tool_calls)) {
+      for (const c of item.tool_calls) if (isRecord(c) && isRecord(c.function)) call(c.function.name, c.function.arguments);
+    }
+  }
+  return current.results.length > 0 ? [...steps, current] : [];
+}
+
 export interface RequestFeatures {
   model: string;
   stream: boolean;
   /** sha256 of the canonical request body — identical requests share this hash. */
   requestHash: string;
-  /** sha256 of the last message (the tool call / step being repeated), or null for tiny messages. */
+  /** sha256 of the last tool call plus its result, else of the last message; null for tiny messages. */
   stepHash: string | null;
+  /** How many times in a row the conversation ends with that same tool call and result (0: no tool result). */
+  stepRun: number;
   /** sha256 of the reusable prefix: model + system + tools + every message except the last one. */
   prefixHash: string;
   /** Estimated tokens of the system prompt plus tool schemas. */
@@ -205,7 +259,13 @@ export function extractRequestFeatures(body: unknown, config: CtxraConfig): Requ
 
   const lastMessage = lastIndex >= 0 ? messages[lastIndex] : undefined;
   let stepHash: string | null = null;
-  if (lastMessage) {
+  let stepRun = 0;
+  const toolSteps = trailingToolSteps(record).map((step) => canonicalJson(step));
+  const lastStep = toolSteps[toolSteps.length - 1];
+  if (lastStep !== undefined) {
+    stepHash = sha256Hex(`step:${model}:tool:${lastStep}`);
+    while (stepRun < toolSteps.length && toolSteps[toolSteps.length - 1 - stepRun] === lastStep) stepRun += 1;
+  } else if (lastMessage) {
     const normalizedStep = lastMessage.text.replace(/\s+/g, ' ').trim();
     if (normalizedStep.length >= config.loopGuard.minStepChars) {
       stepHash = sha256Hex(`step:${model}:${lastMessage.role}:${normalizedStep}`);
@@ -225,15 +285,17 @@ export function extractRequestFeatures(body: unknown, config: CtxraConfig): Requ
     typeof maxOutRaw === 'number' && Number.isFinite(maxOutRaw) && maxOutRaw > 0 ? Math.floor(maxOutRaw) : null;
 
   const { price } = resolvePrice(config, model);
-  const estimatedInputCostUsd = (promptTokens * price.inputPerMTok) / 1_000_000;
+  const promptOnly = { inputTokens: promptTokens, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
+  const estimatedInputCostUsd = computeCostUsd(price, promptOnly);
   const estimatedMaxCostUsd =
-    maxOutputTokens === null ? null : estimatedInputCostUsd + (maxOutputTokens * price.outputPerMTok) / 1_000_000;
+    maxOutputTokens === null ? null : computeCostUsd(price, { ...promptOnly, outputTokens: maxOutputTokens });
 
   return {
     model,
     stream: record.stream === true,
     requestHash,
     stepHash,
+    stepRun,
     prefixHash,
     systemTokens,
     messageTokens,
@@ -265,6 +327,7 @@ export interface LoopCheck {
 export interface BudgetUsage {
   dayKey: string;
   monthKey: string;
+  /** Tokens counted against the token caps: everything except cache reads (those count in USD only). */
   dayTokens: number;
   dayCostUsd: number;
   dayRequests: number;
@@ -301,8 +364,12 @@ export interface PreflightResult {
 export interface RecordOptions {
   /** Raw provider usage object (normalized internally) for completed requests. */
   usage?: unknown;
-  /** Already-normalized usage (e.g. merged from an SSE stream); wins over `usage`. */
+  /** Already-normalized usage (e.g. merged from an SSE stream); wins over `usage`, and is charged on errors too. */
   normalizedUsage?: NormalizedUsage;
+  /** Output size estimated from the response; used when the provider reported no usage. */
+  outputTokensEst?: number;
+  /** true when `normalizedUsage` contains an estimate. */
+  usageEstimated?: boolean;
   outcome: RecordOutcome;
   httpStatus?: number;
   now?: number;
@@ -322,6 +389,8 @@ export interface UsageRecord {
   cacheReadTokens: number;
   cacheCreationTokens: number;
   cacheReported: boolean;
+  /** true when the provider did not report (all of) the usage and Ctxra estimated it. */
+  usageEstimated: boolean;
   costUsd: number;
   cacheHitRatio: number | null;
   loopAction: Action;
@@ -504,6 +573,7 @@ function parseUsageRecord(raw: unknown): UsageRecord | null {
     cacheReadTokens,
     cacheCreationTokens,
     cacheReported: raw.cacheReported === true,
+    usageEstimated: raw.usageEstimated === true,
     costUsd: numOrZero(raw.costUsd),
     cacheHitRatio: typeof raw.cacheHitRatio === 'number' ? raw.cacheHitRatio : null,
     loopAction,
@@ -626,7 +696,7 @@ export class FinOpsEngine {
       if (features.stepHash !== null && entry.stepHash === features.stepHash) stepMatches += 1;
     }
     const requestRepeats = requestMatches + 1;
-    const stepRepeats = features.stepHash === null ? 0 : stepMatches + 1;
+    const stepRepeats = features.stepHash === null ? 0 : Math.max(stepMatches + 1, features.stepRun);
 
     this.loopWindow.push({ at: now, requestHash: features.requestHash, stepHash: features.stepHash });
     if (this.loopWindow.length > cfg.windowSize) this.loopWindow = this.loopWindow.slice(-cfg.windowSize);
@@ -638,8 +708,10 @@ export class FinOpsEngine {
       repeats = Math.max(requestRepeats, stepRepeats);
     }
 
+    // A step seen again after other work is normal (re-running the tests), so it only warns.
+    // Blocking needs the same request, or the same tool call and result several times in a row.
     let action: Action = 'allow';
-    if (repeats >= cfg.blockThreshold) action = 'block';
+    if (Math.max(requestRepeats, features.stepRun) >= cfg.blockThreshold) action = 'block';
     else if (repeats >= cfg.repeatThreshold) action = 'warn';
 
     return { ...base, action, kind, repeats, requestRepeats, stepRepeats };
@@ -731,10 +803,19 @@ export class FinOpsEngine {
 
     const features = decision.features;
     const { price } = resolvePrice(this.config, features.model);
-    const usage: NormalizedUsage =
-      options.outcome === 'completed'
-        ? (options.normalizedUsage ?? normalizeUsage(options.usage))
-        : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheReported: false };
+    let usage = normalizeUsage(null);
+    let usageEstimated = false;
+    if (options.normalizedUsage && options.outcome !== 'blocked') {
+      usage = options.normalizedUsage;
+      usageEstimated = options.usageEstimated === true;
+    } else if (options.outcome === 'completed') {
+      if (isRecord(options.usage)) {
+        usage = normalizeUsage(options.usage);
+      } else {
+        usage = { ...usage, inputTokens: features.promptTokens, outputTokens: options.outputTokensEst ?? 0 };
+        usageEstimated = true;
+      }
+    }
 
     const costUsd = computeCostUsd(price, usage);
     const tokens = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
@@ -771,6 +852,7 @@ export class FinOpsEngine {
       cacheReadTokens: usage.cacheReadTokens,
       cacheCreationTokens: usage.cacheCreationTokens,
       cacheReported: usage.cacheReported,
+      usageEstimated,
       costUsd: Number(costUsd.toFixed(10)),
       cacheHitRatio,
       loopAction: decision.loop.action,
@@ -828,13 +910,14 @@ export class FinOpsEngine {
       t.loopsBlocked += 1;
     }
 
+    const cappedTokens = Math.max(0, record.tokens - record.cacheReadTokens);
     if (record.dayKey === this.day.key) {
-      this.day.tokens += record.tokens;
+      this.day.tokens += cappedTokens;
       this.day.costUsd += record.costUsd;
       this.day.requests += 1;
     }
     if (record.monthKey === this.month.key) {
-      this.month.tokens += record.tokens;
+      this.month.tokens += cappedTokens;
       this.month.costUsd += record.costUsd;
       this.month.requests += 1;
     }

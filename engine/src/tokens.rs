@@ -12,20 +12,33 @@ use sha2::{Digest, Sha256};
 /// dependencies, and provider-reported usage is always preferred whenever it
 /// is available.
 pub fn estimate_tokens(text: &str) -> u64 {
-    if text.is_empty() {
-        return 0;
-    }
-    let mut ascii: u64 = 0;
-    let mut non_ascii: u64 = 0;
-    for ch in text.chars() {
-        if (ch as u32) <= 0x7f {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
+    let mut counter = TokenCounter::default();
+    counter.add(text);
+    counter.tokens()
+}
+
+/// Same estimate for text that arrives in pieces (a stream), without keeping the text.
+#[derive(Default)]
+pub struct TokenCounter {
+    ascii: u64,
+    non_ascii: u64,
+}
+
+impl TokenCounter {
+    pub fn add(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                self.ascii += 1;
+            } else {
+                self.non_ascii += 1;
+            }
         }
     }
-    // ceil(ascii / 4 + non_ascii) without floating point.
-    non_ascii + (ascii + 3) / 4
+
+    pub fn tokens(&self) -> u64 {
+        // ceil(ascii / 4 + non_ascii) without floating point.
+        self.non_ascii + (self.ascii + 3) / 4
+    }
 }
 
 /// JSON with object keys sorted recursively, so equal values always produce

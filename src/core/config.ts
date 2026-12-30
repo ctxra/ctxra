@@ -8,12 +8,35 @@ export const CONFIG_VERSION = 1;
 export const PRICING_NOTE =
   'Default prices are estimates in USD per 1M tokens — override them under "prices" in .ctxra/config.json.';
 
-/** USD per 1M tokens. Every number here is an estimate the user can override. */
-export interface ModelPrice {
+/** USD per 1M tokens. */
+export interface PriceRates {
   inputPerMTok: number;
   outputPerMTok: number;
   cacheReadPerMTok: number;
   cacheWritePerMTok: number;
+}
+
+/** Rates for the whole request once its prompt (cached tokens included) is larger than `overPromptTokens`. */
+export interface LongContextPrice extends PriceRates {
+  overPromptTokens: number;
+}
+
+/** Every number here is an estimate the user can override. */
+export interface ModelPrice extends PriceRates {
+  longContext?: LongContextPrice;
+}
+
+/** Shorthand for the table below: input, output, cache read, cache write, then [threshold, ...same four rates]. */
+function price(
+  input: number,
+  output: number,
+  cacheRead: number,
+  cacheWrite: number,
+  long?: [over: number, input: number, output: number, cacheRead: number, cacheWrite: number],
+): ModelPrice {
+  const row: ModelPrice = { inputPerMTok: input, outputPerMTok: output, cacheReadPerMTok: cacheRead, cacheWritePerMTok: cacheWrite };
+  if (long) row.longContext = { overPromptTokens: long[0], ...price(long[1], long[2], long[3], long[4]) };
+  return row;
 }
 
 export interface ProxySettings {
@@ -103,21 +126,52 @@ export function defaultConfig(): CtxraConfig {
       blockThreshold: 5,
       minStepChars: 24,
     },
+    // Published standard rates of 2026-12-30: platform.claude.com and developers.openai.com pricing pages.
     prices: {
-      'claude-opus-4-5': { inputPerMTok: 5, outputPerMTok: 25, cacheReadPerMTok: 0.5, cacheWritePerMTok: 6.25 },
-      'claude-opus-4-1': { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75 },
-      'claude-opus-4': { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75 },
-      'claude-sonnet-4-5': { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75 },
-      'claude-sonnet-4': { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75 },
-      'claude-haiku-4-5': { inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25 },
-      'gpt-5-codex': { inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.125, cacheWritePerMTok: 1.25 },
-      'gpt-5-mini': { inputPerMTok: 0.25, outputPerMTok: 2, cacheReadPerMTok: 0.025, cacheWritePerMTok: 0.25 },
-      'gpt-5': { inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.125, cacheWritePerMTok: 1.25 },
-      'gpt-4.1': { inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: 0.5, cacheWritePerMTok: 2 },
-      'o3': { inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: 0.5, cacheWritePerMTok: 2 },
-      'gemini-2.5-pro': { inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.3125, cacheWritePerMTok: 1.25 },
-      'gemini-2.5-flash': { inputPerMTok: 0.3, outputPerMTok: 2.5, cacheReadPerMTok: 0.075, cacheWritePerMTok: 0.3 },
-      default: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75 },
+      'claude-fable-5-2': price(8, 40, 0.2, 10),
+      'claude-fable-5-1': price(10, 50, 0.25, 12.5),
+      'claude-fable-5': price(10, 50, 1, 12.5),
+      'claude-opus-5-6': price(4, 20, 0.2, 5),
+      'claude-opus-5-5': price(4, 20, 0.2, 5),
+      'claude-opus-5': price(5, 25, 0.5, 6.25),
+      'claude-opus-4-8': price(5, 25, 0.5, 6.25),
+      'claude-opus-4-7': price(5, 25, 0.5, 6.25),
+      'claude-opus-4-6': price(5, 25, 0.5, 6.25),
+      'claude-opus-4-5': price(5, 25, 0.5, 6.25),
+      'claude-opus-4-1': price(15, 75, 1.5, 18.75),
+      'claude-opus-4': price(15, 75, 1.5, 18.75),
+      'claude-sonnet-5-6': price(2, 10, 0.1, 2.5),
+      'claude-sonnet-5-5': price(2, 10, 0.1, 2.5),
+      'claude-sonnet-5': price(2, 10, 0.2, 2.5),
+      'claude-sonnet-4-6': price(3, 15, 0.3, 3.75),
+      'claude-sonnet-4-5': price(3, 15, 0.3, 3.75),
+      'claude-sonnet-4': price(3, 15, 0.3, 3.75),
+      'claude-haiku-5-5': price(0.1, 0.5, 0.01, 0.125, [100000, 0.5, 2.5, 0.05, 0.625]),
+      'claude-haiku-4-5': price(1, 5, 0.1, 1.25),
+      'gpt-6.3-astra': price(8, 40, 0.4, 10, [272000, 16, 60, 0.8, 20]),
+      'gpt-6.2-astra': price(8, 40, 0.4, 10, [272000, 16, 60, 0.8, 20]),
+      'gpt-6-astra': price(10, 50, 1, 12.5, [272000, 20, 75, 2, 25]),
+      'gpt-6.2-sol': price(2, 10, 0.1, 2.5, [272000, 4, 15, 0.2, 5]),
+      'gpt-6.1-sol': price(2, 10, 0.1, 2.5, [272000, 4, 15, 0.2, 5]),
+      'gpt-6-sol': price(2, 10, 0.2, 2.5, [272000, 4, 15, 0.4, 5]),
+      'gpt-6.1-terra': price(1, 5, 0.05, 1.25, [272000, 2, 7.5, 0.1, 2.5]),
+      'gpt-6-luna': price(0.1, 0.5, 0.01, 0.125, [272000, 0.2, 0.75, 0.02, 0.25]),
+      'gpt-5.6-sol': price(5, 30, 0.5, 6.25, [272000, 10, 45, 1, 12.5]),
+      'gpt-5.6-terra': price(2, 12, 0.2, 2.5, [272000, 4, 18, 0.4, 5]),
+      'gpt-5.6-luna': price(0.2, 1.2, 0.02, 0.25, [272000, 0.4, 1.8, 0.04, 0.5]),
+      'gpt-5.5': price(5, 30, 0.5, 5, [272000, 10, 45, 1, 10]),
+      'gpt-5.4': price(2.5, 15, 0.25, 2.5, [272000, 5, 22.5, 0.5, 5]),
+      'gpt-5.4-mini': price(0.75, 4.5, 0.075, 0.75),
+      'gpt-5.4-nano': price(0.2, 1.25, 0.02, 0.2),
+      'gpt-5.2': price(1.75, 14, 0.175, 1.75),
+      'gpt-5-codex': price(1.25, 10, 0.125, 1.25),
+      'gpt-5-mini': price(0.25, 2, 0.025, 0.25),
+      'gpt-5': price(1.25, 10, 0.125, 1.25),
+      'gpt-4.1': price(2, 8, 0.5, 2),
+      o3: price(2, 8, 0.5, 2),
+      'gemini-2.5-pro': price(1.25, 10, 0.3125, 1.25),
+      'gemini-2.5-flash': price(0.3, 2.5, 0.075, 0.3),
+      default: price(3, 15, 0.3, 3.75),
     },
   };
 }
@@ -126,7 +180,7 @@ export function defaultConfigPath(cwd: string): string {
   return path.join(cwd, '.ctxra', 'config.json');
 }
 
-const PRICE_FIELDS: Array<keyof ModelPrice> = [
+const PRICE_FIELDS: Array<keyof PriceRates> = [
   'inputPerMTok',
   'outputPerMTok',
   'cacheReadPerMTok',
@@ -222,6 +276,20 @@ export function mergeConfig(base: CtxraConfig, patch: unknown, source = 'config'
       for (const field of PRICE_FIELDS) {
         const v = value[field];
         if (v !== undefined) merged[field] = numberField(v, `${source}: prices.${key}.${field}`, { min: 0 });
+      }
+      if (value.longContext === null) {
+        delete merged.longContext; // one flat price for this model
+      } else if (value.longContext !== undefined) {
+        const field = `${source}: prices.${key}.longContext`;
+        if (!isRecord(value.longContext)) throw new Error(`${field} must be an object or null`);
+        const { longContext: base, ...rates } = merged;
+        const long: LongContextPrice = { ...(base ?? { overPromptTokens: Number.NaN, ...rates }) };
+        long.overPromptTokens = numberField(value.longContext.overPromptTokens ?? long.overPromptTokens, `${field}.overPromptTokens`, { min: 0 });
+        for (const f of PRICE_FIELDS) {
+          const v = value.longContext[f];
+          if (v !== undefined) long[f] = numberField(v, `${field}.${f}`, { min: 0 });
+        }
+        merged.longContext = long;
       }
       out.prices[key] = merged;
     }

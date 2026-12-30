@@ -202,6 +202,104 @@ test('preflight: repeated tool calls (new request, same last step) are caught', 
   assert.equal(result.action, 'warn');
 });
 
+type Turn = { role: string; content: unknown };
+
+/** One agent step in Anthropic shape: a tool call and its result, with fresh ids. */
+function toolStep(n: number, input: unknown, result: string): Turn[] {
+  return [
+    { role: 'assistant', content: [{ type: 'tool_use', id: `t${n}`, name: 'Edit', input }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${n}`, content: result }] },
+  ];
+}
+
+/** Sends the growing conversation after every step and returns what the guard decided each time. */
+function runSteps(steps: Turn[][], first: Turn = { role: 'user', content: 'fix every file' }): string[] {
+  const engine = engineFor();
+  const messages = [first];
+  return steps.map((step) => {
+    messages.push(...step);
+    return engine.preflight(body(messages as Array<{ role: string; content: string }>)).action;
+  });
+}
+
+const SAME_RESULT = 'The file has been updated successfully.';
+
+test('loop guard: different tool calls with the same result text are not a loop', () => {
+  const steps = Array.from({ length: 8 }, (_, i) => toolStep(i, { file: `f${i}.ts` }, SAME_RESULT));
+  assert.deepEqual(new Set(runSteps(steps)), new Set(['allow']));
+});
+
+test('loop guard: the same call with the same result several times in a row is blocked', () => {
+  const steps = Array.from({ length: 5 }, (_, i) => toolStep(i, { file: 'a.ts' }, SAME_RESULT));
+  assert.deepEqual(runSteps(steps), ['allow', 'allow', 'warn', 'warn', 'block']);
+});
+
+test('loop guard: repeating a call between other work only warns', () => {
+  const steps = Array.from({ length: 12 }, (_, i) =>
+    i % 2 === 0 ? toolStep(i, { file: `f${i}.ts` }, SAME_RESULT) : toolStep(i, { run: 'npm test' }, '3 failed, 82 passed'),
+  );
+  const actions = runSteps(steps);
+  assert.ok(actions.includes('warn'));
+  assert.ok(!actions.includes('block'));
+});
+
+test('extractRequestFeatures: counts repeated steps in OpenAI chat and Responses shapes', () => {
+  const config = defaultConfig();
+  const user = { role: 'user', content: 'go' };
+  const chat = [1, 2, 3].flatMap((n) => [
+    { role: 'assistant', content: null, tool_calls: [{ id: `c${n}`, type: 'function', function: { name: 'ls', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: `c${n}`, content: 'a.ts' },
+  ]);
+  const responses = [1, 2, 3].flatMap((n) => [
+    { type: 'function_call', call_id: `c${n}`, name: 'ls', arguments: '{}' },
+    { type: 'function_call_output', call_id: `c${n}`, output: 'a.ts' },
+  ]);
+  assert.equal(extractRequestFeatures({ model: 'gpt-5', messages: [user, ...chat] }, config).stepRun, 3);
+  assert.equal(extractRequestFeatures({ model: 'gpt-5', input: [user, ...responses] }, config).stepRun, 3);
+  // a new user message starts over
+  assert.equal(extractRequestFeatures({ model: 'gpt-5', messages: [...chat, user] }, config).stepRun, 0);
+  assert.equal(extractRequestFeatures({ model: 'gpt-5', messages: [...chat, user, ...chat.slice(0, 2)] }, config).stepRun, 1);
+});
+
+test('token caps: cache reads count in USD only', () => {
+  const engine = engineFor();
+  const decision = engine.preflight(body([{ role: 'user', content: 'hello there' }]));
+  const usage = { input_tokens: 200, output_tokens: 600, cache_read_input_tokens: 100_000, cache_creation_input_tokens: 50 };
+  const record = engine.record(decision, { usage, outcome: 'completed' });
+  assert.equal(record.tokens, 100_850);
+  assert.equal(engine.snapshot().budget.usage.dayTokens, 850);
+  assert.ok(record.costUsd > 0.03);
+});
+
+test('record: missing usage is estimated and marked', () => {
+  const engine = engineFor();
+  const decision = engine.preflight(body([{ role: 'user', content: 'hello there' }]));
+  const record = engine.record(decision, { outcome: 'completed', outputTokensEst: 40 });
+  assert.equal(record.inputTokens, decision.features.promptTokens);
+  assert.equal(record.outputTokens, 40);
+  assert.equal(record.usageEstimated, true);
+  const reported = engine.record(decision, { outcome: 'completed', usage: { input_tokens: 5, output_tokens: 1 } });
+  assert.equal(reported.usageEstimated, false);
+});
+
+test('normalizeUsage: OpenAI cache writes are part of the prompt', () => {
+  const usage = normalizeUsage({
+    prompt_tokens: 1000,
+    completion_tokens: 10,
+    prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 300 },
+  });
+  assert.deepEqual([usage.inputTokens, usage.cacheReadTokens, usage.cacheCreationTokens], [100, 600, 300]);
+});
+
+test('computeCostUsd: long-context rates apply to the whole request above the threshold', () => {
+  const price = defaultConfig().prices['claude-haiku-5-5'];
+  assert.ok(price);
+  const cost = (cacheReadTokens: number): number =>
+    Number(computeCostUsd(price, { inputTokens: 0, outputTokens: 1000, cacheReadTokens, cacheCreationTokens: 0 }).toFixed(8));
+  assert.equal(cost(100_000), 0.0015);
+  assert.equal(cost(100_001), 0.00750005);
+});
+
 test('preflight: loop guard can be disabled', () => {
   const engine = engineFor({ loopGuard: { enabled: false } });
   const same = body([{ role: 'user', content: 'again and again and again' }]);
