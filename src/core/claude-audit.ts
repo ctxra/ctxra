@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { resolvePrice, type CtxraConfig } from './config.js';
+import { resolvePrice, type BudgetCaps, type CtxraConfig } from './config.js';
 import { computeCostUsd, dayKeyOf, normalizeUsage, type NormalizedUsage } from './finops.js';
 import { isRecord } from './tokens.js';
 
@@ -70,6 +70,30 @@ export interface LogAudit {
   daysOverCap: number;
   /** Tokens as the caps count them: without cache reads. */
   cappedTokens: number;
+  peakDayUsd: number;
+  peakDayTokens: number;
+}
+
+export type Caps = Omit<BudgetCaps, 'warnRatio'>;
+
+/** Usage plus 25%, rounded up to two or three digits: the busiest day then sits at the default warning line. */
+function withRoom(used: number): number {
+  const target = used * 1.25;
+  let step = 1;
+  while (target / step >= 100) step *= 10;
+  return Math.ceil(target / step) * step;
+}
+
+/** Caps that would have let the last 30 days through, or null when the current ones do. Never lowers a cap. */
+export function suggestCaps(caps: Caps, logs: LogAudit): Caps | null {
+  const fit = (cap: number, used: number): number => (used > cap ? withRoom(used) : cap);
+  const suggested: Caps = {
+    dailyTokens: fit(caps.dailyTokens, logs.peakDayTokens),
+    monthlyTokens: fit(caps.monthlyTokens, logs.cappedTokens),
+    dailyUsd: fit(caps.dailyUsd, logs.peakDayUsd),
+    monthlyUsd: fit(caps.monthlyUsd, logs.costUsd),
+  };
+  return (Object.keys(suggested) as Array<keyof Caps>).some((key) => suggested[key] !== caps[key]) ? suggested : null;
 }
 
 interface LoggedResponse {
@@ -129,7 +153,7 @@ export function auditClaudeLogs(config: CtxraConfig, configDir: string, now: num
     }
   }
 
-  const audit: LogAudit = { logFiles: files.length, sessions: 0, responses: 0, costUsd: 0, cacheHitRatio: 0, idleRewrites: 0, idleExtraUsd: 0, activeDays: 0, daysOverCap: 0, cappedTokens: 0 };
+  const audit: LogAudit = { logFiles: files.length, sessions: 0, responses: 0, costUsd: 0, cacheHitRatio: 0, idleRewrites: 0, idleExtraUsd: 0, activeDays: 0, daysOverCap: 0, cappedTokens: 0, peakDayUsd: 0, peakDayTokens: 0 };
   const days = new Map<string, { usd: number; tokens: number }>();
   const sessions = new Set<string>();
   let read = 0;
@@ -149,6 +173,8 @@ export function auditClaudeLogs(config: CtxraConfig, configDir: string, now: num
   }
   audit.sessions = sessions.size;
   audit.activeDays = days.size;
+  audit.peakDayUsd = Math.max(0, ...[...days.values()].map((day) => day.usd));
+  audit.peakDayTokens = Math.max(0, ...[...days.values()].map((day) => day.tokens));
   audit.daysOverCap = [...days.values()].filter((day) => day.usd > config.budgets.dailyUsd || day.tokens > config.budgets.dailyTokens).length;
   audit.cacheHitRatio = read / Math.max(1, prompt);
 

@@ -381,9 +381,9 @@ Next: ctxra connect claude
 
 test('audit --json: counts each response once, also when a resumed session copied it', async () => {
   const { out } = await cliWithEnv(tempDir(), { CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'audit', '--json');
-  const { claude, costUsd, cacheHitRatio, idleExtraUsd, ...counts } = JSON.parse(out) as Record<string, any>;
+  const { claude, costUsd, cacheHitRatio, idleExtraUsd, peakDayUsd, peakDayTokens, ...counts } = JSON.parse(out) as Record<string, any>;
   assert.deepEqual(claude, { found: false, version: null, baseUrl: 'default' });
-  assert.deepEqual(counts, { days: 30, logFiles: 3, sessions: 3, responses: 6, idleRewrites: 3, activeDays: 2, daysOverCap: 0, cappedTokens: 403_500 });
+  assert.deepEqual(counts, { days: 30, logFiles: 3, sessions: 3, responses: 6, idleRewrites: 3, activeDays: 2, daysOverCap: 0, cappedTokens: 403_500, suggestedCaps: null });
   assert.deepEqual([costUsd, cacheHitRatio, idleExtraUsd].map((n: number) => n.toFixed(4)), ['2.9662', '0.2008', '2.0400']);
 });
 
@@ -522,5 +522,28 @@ test('connect: warns first when the last 30 days were above the caps', async () 
   const { dir } = claudeHome(null);
   fs.cpSync(path.join(CLAUDE_HOME, 'projects'), path.join(dir, '.claude', 'projects'), { recursive: true });
   const { out } = await cliWithEnv(dir, { CTXRA_DAILY_USD: '0.0001', CTXRA_MONTHLY_USD: '1' }, 'connect', 'claude');
-  assert.match(out, /^Warning: the proxy stops requests above a cap\n  You were above the daily cap \(.* on (\d+) of \1 days\.\n  Your last 30 days \(\$2\.97, /);
+  assert.match(out, /^Warning: the proxy stops requests above a cap\n  Your caps .*\n  You were above the daily cap on (\d+) of \1 days\.\n  Your last 30 days \(\$2\.97, .*\n  Suggested caps .*\n  To use them: ctxra audit --apply-caps\n/);
+});
+
+test('audit: suggests caps and raises them only when asked', async () => {
+  const dir = tempDir();
+  const config = path.join(dir, '.ctxra', 'config.json');
+  const before = '{"budgets": {"dailyUsd": 1, "monthlyUsd": 400}, "note": "mine"}';
+  fs.mkdirSync(path.dirname(config));
+  fs.writeFileSync(config, before);
+  const env = { CLAUDE_CONFIG_DIR: CLAUDE_HOME };
+
+  const audit = await cliWithEnv(dir, env, 'audit');
+  assert.match(audit.out, / {2}Suggested caps {3}day \$3\.00 or 2\.00M tokens · month \$400\.00 or 40\.00M tokens\n {2}To use them: ctxra audit --apply-caps\n\nNext: /);
+  assert.equal(fs.readFileSync(config, 'utf8'), before);
+
+  const applied = await cliWithEnv(dir, env, 'audit', '--apply-caps');
+  assert.equal(applied.code, 0);
+  assert.match(applied.out, /now {5}day \$3\.00 or/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { budgets: { dailyUsd: 3, monthlyUsd: 400 }, note: 'mine' });
+  assert.match((await cliWithEnv(dir, env, 'audit', '--apply-caps')).out, /Nothing was changed/);
+
+  const none = await cliWithEnv(tempDir(), { ...env, CTXRA_DAILY_USD: '1' }, 'audit', '--apply-caps');
+  assert.equal(none.code, 1);
+  assert.match(none.err, /Run "ctxra init" first/);
 });

@@ -25,7 +25,7 @@ import {
 import { HandoffStore } from './core/handoff-store.js';
 import { findClaudeLog, fitSessionDraft, readClaudeLog, type SessionDraft } from './core/claude-log.js';
 import { ConnectError, connectClaude, disconnectClaude, localProxyUrl } from './core/claude-connect.js';
-import { AUDIT_DAYS, auditClaudeLogs, claudeConfigDir, detectClaude, type ClaudeInstall, type LogAudit } from './core/claude-audit.js';
+import { AUDIT_DAYS, auditClaudeLogs, claudeConfigDir, detectClaude, suggestCaps, type Caps, type ClaudeInstall, type LogAudit } from './core/claude-audit.js';
 import { createSecretGuard, redactDeep } from './core/secret-guard.js';
 import { isRecord } from './core/tokens.js';
 import {
@@ -230,7 +230,7 @@ async function cmdInit(args: string[], io: CliIO): Promise<number> {
   );
   const config = loadConfigOrReport(io, configFlag);
   if (!config) return 1;
-  io.stdout(`\n${formatAudit(...runAudit(config.config, io))}`);
+  io.stdout(`\n${formatAudit(config.config, ...runAudit(config.config, io))}`);
   return 0;
 }
 
@@ -250,7 +250,50 @@ const BASE_URL_TEXT: Record<ClaudeInstall['baseUrl'], string> = {
   unreadable: 'settings.json could not be read',
 };
 
-function formatAudit(claude: ClaudeInstall, logs: LogAudit): string {
+const formatCaps = (caps: Caps): string =>
+  `day ${fmtUsd(caps.dailyUsd)} or ${fmtTokens(caps.dailyTokens)} tokens · month ${fmtUsd(caps.monthlyUsd)} or ${fmtTokens(caps.monthlyTokens)} tokens`;
+
+/** Empty when the last 30 days fit the caps. */
+function capWarning(config: CtxraConfig, logs: LogAudit): string[] {
+  const suggested = suggestCaps(config.budgets, logs);
+  if (suggested === null) return [];
+  const { monthlyUsd, monthlyTokens } = config.budgets;
+  const lines = ['Warning: the proxy stops requests above a cap', `  Your caps        ${formatCaps(config.budgets)}`];
+  if (logs.daysOverCap > 0) lines.push(`  You were above the daily cap on ${logs.daysOverCap} of ${logs.activeDays} days.`);
+  if (logs.costUsd > monthlyUsd || logs.cappedTokens > monthlyTokens) {
+    lines.push(`  Your last ${AUDIT_DAYS} days (${fmtUsd(logs.costUsd)}, ${fmtTokens(logs.cappedTokens)} tokens) are above the monthly cap.`);
+  }
+  lines.push(`  Suggested caps   ${formatCaps(suggested)}`, '  To use them: ctxra audit --apply-caps', '');
+  return lines;
+}
+
+/** Raises the caps in the config file and leaves everything else in it alone. */
+function applyCaps({ config, configPath, fileExists }: LoadedConfig, logs: LogAudit, io: CliIO): number {
+  const suggested = suggestCaps(config.budgets, logs);
+  if (suggested === null) {
+    io.stdout(`Your last ${AUDIT_DAYS} days fit your caps. Nothing was changed.\n`);
+    return 0;
+  }
+  if (!fileExists) {
+    io.stderr(`There is no config file at ${configPath}. Run "ctxra init" first.\n`);
+    return 1;
+  }
+  const raised = Object.entries(suggested).filter(([key, cap]) => cap !== config.budgets[key as keyof Caps]);
+  try {
+    const file = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, object | undefined>;
+    file.budgets = { ...file.budgets, ...Object.fromEntries(raised) };
+    fs.writeFileSync(configPath, `${JSON.stringify(file, null, 2)}\n`);
+  } catch (error) {
+    io.stderr(`Could not write ${configPath}: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  io.stdout(
+    `Changed the caps in ${displayPath(io.cwd, configPath)}\n  before  ${formatCaps(config.budgets)}\n  now     ${formatCaps(suggested)}\nRestart the proxy if it is running.\n`,
+  );
+  return 0;
+}
+
+function formatAudit(config: CtxraConfig, claude: ClaudeInstall, logs: LogAudit): string {
   const count = (n: number): string => n.toLocaleString('en-US');
   const name = !claude.found ? 'Claude Code was not found on PATH' : `Claude Code ${claude.version ?? '(unknown version)'}`;
   const lines = [`${name} · ${BASE_URL_TEXT[claude.baseUrl]}`, ''];
@@ -267,7 +310,7 @@ function formatAudit(claude: ClaudeInstall, logs: LogAudit): string {
       'An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.',
     );
   }
-  lines.push('', `Next: ctxra ${claude.found && claude.baseUrl === 'default' ? 'connect claude' : 'proxy'}`, '');
+  lines.push('', ...capWarning(config, logs), `Next: ctxra ${claude.found && claude.baseUrl === 'default' ? 'connect claude' : 'proxy'}`, '');
   return lines.join('\n');
 }
 
@@ -279,12 +322,13 @@ Calls no API and prints totals only: no prompts, paths, or session ids.
 
 Options:
   --json              Print the totals as JSON
-  --config <path>     Config file with your prices (default .ctxra/config.json)
+  --apply-caps        Raise the caps that these days were above to the suggested ones
+  --config <path>     Config file with your prices and caps (default .ctxra/config.json)
   -h, --help          Show this help
 `;
   const parsed = parseOptions(
     args,
-    { json: { type: 'boolean' }, config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    { json: { type: 'boolean' }, 'apply-caps': { type: 'boolean' }, config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
     usage,
     io,
   );
@@ -296,26 +340,15 @@ Options:
   const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'));
   if (!loaded) return 1;
   const [claude, logs] = runAudit(loaded.config, io);
-  io.stdout(parsed.values.json === true ? `${JSON.stringify({ claude, days: AUDIT_DAYS, ...logs }, null, 2)}\n` : formatAudit(claude, logs));
+  if (parsed.values['apply-caps'] === true) return applyCaps(loaded, logs, io);
+  const report = { claude, days: AUDIT_DAYS, ...logs, suggestedCaps: suggestCaps(loaded.config.budgets, logs) };
+  io.stdout(parsed.values.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatAudit(loaded.config, claude, logs));
   return 0;
 }
 
 /* -------------------------------------------------------------------------- */
 /*                            connect / disconnect                            */
 /* -------------------------------------------------------------------------- */
-
-function capWarning(config: CtxraConfig, logs: LogAudit): string[] {
-  const { dailyUsd, dailyTokens, monthlyUsd, monthlyTokens } = config.budgets;
-  const lines: string[] = [];
-  if (logs.daysOverCap > 0) {
-    lines.push(`  You were above the daily cap (${fmtUsd(dailyUsd)} or ${fmtTokens(dailyTokens)} tokens) on ${logs.daysOverCap} of ${logs.activeDays} days.`);
-  }
-  if (logs.costUsd > monthlyUsd || logs.cappedTokens > monthlyTokens) {
-    lines.push(`  Your last ${AUDIT_DAYS} days (${fmtUsd(logs.costUsd)}, ${fmtTokens(logs.cappedTokens)} tokens) are above the monthly cap (${fmtUsd(monthlyUsd)} or ${fmtTokens(monthlyTokens)} tokens).`);
-  }
-  if (lines.length === 0) return [];
-  return ['Warning: the proxy stops requests above a cap', ...lines, '  Raise the caps under "budgets" in .ctxra/config.json if you do not want that.', ''];
-}
 
 function cmdConnect(command: 'connect' | 'disconnect', args: string[], io: CliIO): number {
   const connect = command === 'connect';

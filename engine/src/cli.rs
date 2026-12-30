@@ -1,8 +1,8 @@
 //! `clap`-based CLI: `init`, `proxy`, `metrics`, `handoff create|auto|show|list|validate`.
 
 use crate::claude_audit::{
-    audit_claude_logs, claude_config_dir, detect_claude, BaseUrlState, ClaudeInstall, LogAudit,
-    AUDIT_DAYS,
+    audit_claude_logs, claude_config_dir, detect_claude, suggest_caps, BaseUrlState, Caps,
+    ClaudeInstall, LogAudit, AUDIT_DAYS,
 };
 use crate::claude_connect::{connect_claude, disconnect_claude, local_proxy_url, Undo};
 use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
@@ -260,6 +260,8 @@ struct ProxyCmd {
 struct AuditCmd {
     #[arg(long)]
     json: bool,
+    #[arg(long)]
+    apply_caps: bool,
     #[arg(long)]
     config: Option<String>,
     #[arg(short = 'h', long = "help")]
@@ -561,7 +563,10 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
         return 1;
     };
     let (claude, logs) = run_audit(&loaded.config, io);
-    io.out(&format!("\n{}", format_audit(&claude, &logs)));
+    io.out(&format!(
+        "\n{}",
+        format_audit(&loaded.config, &claude, &logs)
+    ));
     0
 }
 
@@ -578,7 +583,99 @@ fn run_audit(config: &CtxraConfig, io: &CliIo) -> (ClaudeInstall, LogAudit) {
     )
 }
 
-fn format_audit(claude: &ClaudeInstall, logs: &LogAudit) -> String {
+fn format_caps(caps: &Caps) -> String {
+    format!(
+        "day {} or {} tokens · month {} or {} tokens",
+        fmt_usd(caps.daily_usd),
+        fmt_tokens(caps.daily_tokens),
+        fmt_usd(caps.monthly_usd),
+        fmt_tokens(caps.monthly_tokens)
+    )
+}
+
+/// Empty when the last 30 days fit the caps.
+fn cap_warning(config: &CtxraConfig, logs: &LogAudit) -> Vec<String> {
+    let caps = Caps::of(config);
+    let Some(suggested) = suggest_caps(&caps, logs) else {
+        return Vec::new();
+    };
+    let mut lines = vec![
+        "Warning: the proxy stops requests above a cap".to_string(),
+        format!("  Your caps        {}", format_caps(&caps)),
+    ];
+    if logs.days_over_cap > 0 {
+        lines.push(format!(
+            "  You were above the daily cap on {} of {} days.",
+            logs.days_over_cap, logs.active_days
+        ));
+    }
+    let tokens = logs.capped_tokens as f64;
+    if logs.cost_usd > caps.monthly_usd || tokens > caps.monthly_tokens {
+        lines.push(format!(
+            "  Your last {AUDIT_DAYS} days ({}, {} tokens) are above the monthly cap.",
+            fmt_usd(logs.cost_usd),
+            fmt_tokens(tokens)
+        ));
+    }
+    lines.extend([
+        format!("  Suggested caps   {}", format_caps(&suggested)),
+        "  To use them: ctxra audit --apply-caps".to_string(),
+        String::new(),
+    ]);
+    lines
+}
+
+/// Whole numbers without a decimal point, as the config file has them.
+fn cap_number(cap: f64) -> Value {
+    if cap.fract() == 0.0 && cap < 9e15 {
+        json!(cap as u64)
+    } else {
+        json!(cap)
+    }
+}
+
+/// Raises the caps in the config file and leaves everything else in it alone.
+fn apply_caps(loaded: &LoadedConfig, logs: &LogAudit, io: &CliIo) -> i32 {
+    let caps = Caps::of(&loaded.config);
+    let path = &loaded.config_path;
+    let Some(suggested) = suggest_caps(&caps, logs) else {
+        io.out(&format!(
+            "Your last {AUDIT_DAYS} days fit your caps. Nothing was changed.\n"
+        ));
+        return 0;
+    };
+    if !loaded.file_exists {
+        io.err(&format!(
+            "There is no config file at {}. Run \"ctxra init\" first.\n",
+            path.display()
+        ));
+        return 1;
+    }
+    let write = || -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut file: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for ((key, cap), (_, before)) in suggested.entries().into_iter().zip(caps.entries()) {
+            if cap != before {
+                file["budgets"][key] = cap_number(cap);
+            }
+        }
+        let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        std::fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
+    };
+    if let Err(error) = write() {
+        io.err(&format!("Could not write {}: {error}\n", path.display()));
+        return 1;
+    }
+    io.out(&format!(
+        "Changed the caps in {}\n  before  {}\n  now     {}\nRestart the proxy if it is running.\n",
+        display_path(&io.cwd, path),
+        format_caps(&caps),
+        format_caps(&suggested)
+    ));
+    0
+}
+
+fn format_audit(config: &CtxraConfig, claude: &ClaudeInstall, logs: &LogAudit) -> String {
     let count = |n: usize| group_thousands(n as i64);
     let name = if claude.found {
         let version = claude.version.as_deref().unwrap_or("(unknown version)");
@@ -620,7 +717,9 @@ fn format_audit(claude: &ClaudeInstall, logs: &LogAudit) -> String {
     } else {
         "Next: ctxra proxy"
     };
-    lines.extend(["", next, ""].map(String::from));
+    lines.push(String::new());
+    lines.extend(cap_warning(config, logs));
+    lines.extend([next, ""].map(String::from));
     lines.join("\n")
 }
 
@@ -633,7 +732,8 @@ Calls no API and prints totals only: no prompts, paths, or session ids.
 
 Options:
   --json              Print the totals as JSON
-  --config <path>     Config file with your prices (default .ctxra/config.json)
+  --apply-caps        Raise the caps that these days were above to the suggested ones
+  --config <path>     Config file with your prices and caps (default .ctxra/config.json)
   -h, --help          Show this help\n"
     );
     let Some(cmd) = parse_cli::<AuditCmd>(args, &usage, io) else {
@@ -647,8 +747,11 @@ Options:
         return 1;
     };
     let (claude, logs) = run_audit(&loaded.config, io);
+    if cmd.apply_caps {
+        return apply_caps(&loaded, &logs, io);
+    }
     if !cmd.json {
-        io.out(&format_audit(&claude, &logs));
+        io.out(&format_audit(&loaded.config, &claude, &logs));
         return 0;
     }
     let mut report = json!({ "claude": claude, "days": AUDIT_DAYS });
@@ -656,6 +759,13 @@ Options:
         (report.as_object_mut(), serde_json::to_value(&logs))
     {
         report.extend(totals);
+        let suggested = suggest_caps(&Caps::of(&loaded.config), &logs).map(|caps| {
+            let caps = caps
+                .entries()
+                .map(|(key, cap)| (key.to_string(), cap_number(cap)));
+            Value::Object(caps.into_iter().collect())
+        });
+        report.insert("suggestedCaps".to_string(), json!(suggested));
     }
     io.out(&format!(
         "{}\n",
@@ -667,42 +777,6 @@ Options:
 /* -------------------------------------------------------------------------- */
 /*                            connect / disconnect                            */
 /* -------------------------------------------------------------------------- */
-
-fn cap_warning(config: &CtxraConfig, logs: &LogAudit) -> Vec<String> {
-    let caps = &config.budgets;
-    let mut lines = Vec::new();
-    if logs.days_over_cap > 0 {
-        lines.push(format!(
-            "  You were above the daily cap ({} or {} tokens) on {} of {} days.",
-            fmt_usd(caps.daily_usd),
-            fmt_tokens(caps.daily_tokens),
-            logs.days_over_cap,
-            logs.active_days
-        ));
-    }
-    let tokens = logs.capped_tokens as f64;
-    if logs.cost_usd > caps.monthly_usd || tokens > caps.monthly_tokens {
-        lines.push(format!(
-            "  Your last {AUDIT_DAYS} days ({}, {} tokens) are above the monthly cap ({} or {} tokens).",
-            fmt_usd(logs.cost_usd),
-            fmt_tokens(tokens),
-            fmt_usd(caps.monthly_usd),
-            fmt_tokens(caps.monthly_tokens)
-        ));
-    }
-    if !lines.is_empty() {
-        lines.insert(
-            0,
-            "Warning: the proxy stops requests above a cap".to_string(),
-        );
-        lines.push(
-            "  Raise the caps under \"budgets\" in .ctxra/config.json if you do not want that."
-                .to_string(),
-        );
-        lines.push(String::new());
-    }
-    lines
-}
 
 const CONNECT_USAGE: &str = "Usage: ctxra connect claude [options]
 
@@ -2667,11 +2741,45 @@ Next: ctxra connect claude
         let env = [("CTXRA_DAILY_USD", "0.0001"), ("CTXRA_MONTHLY_USD", "1")];
         let (_, out, _) = cli_with_env(&dir, &env, &["connect", "claude"]).await;
         assert!(
-            out.starts_with(
-                "Warning: the proxy stops requests above a cap\n  You were above the daily cap ("
-            ),
+            out.starts_with("Warning: the proxy stops requests above a cap\n"),
             "{out}"
         );
-        assert!(out.contains("above the monthly cap ($1.00 or "), "{out}");
+        assert!(out.contains("are above the monthly cap."), "{out}");
+        assert!(
+            out.contains("To use them: ctxra audit --apply-caps"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_suggests_caps_and_raises_them_only_when_asked() {
+        let dir = temp_dir("caps");
+        let config = dir.join(".ctxra/config.json");
+        std::fs::create_dir(dir.join(".ctxra")).unwrap();
+        let before = r#"{"budgets": {"dailyUsd": 1, "monthlyUsd": 400}, "note": "mine"}"#;
+        std::fs::write(&config, before).unwrap();
+        let env = [("CLAUDE_CONFIG_DIR", CLAUDE_HOME)];
+
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit"]).await;
+        assert!(out.contains("  Suggested caps   day $3.00 or 2.00M tokens · month $400.00 or 40.00M tokens\n  To use them: ctxra audit --apply-caps\n\nNext: "), "{out}");
+        assert_eq!(read(&config), before);
+
+        let (code, out, _) = cli_with_env(&dir, &env, &["audit", "--apply-caps"]).await;
+        assert!(code == 0 && out.contains("now     day $3.00 or"), "{out}");
+        let after: Value = serde_json::from_str(&read(&config)).unwrap();
+        assert_eq!(
+            after,
+            json!({"budgets": {"dailyUsd": 3, "monthlyUsd": 400}, "note": "mine"})
+        );
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit", "--apply-caps"]).await;
+        assert!(out.contains("Nothing was changed"), "{out}");
+
+        let env = [env[0], ("CTXRA_DAILY_USD", "1")];
+        let empty = temp_dir("caps-none");
+        let (code, _, err) = cli_with_env(&empty, &env, &["audit", "--apply-caps"]).await;
+        assert!(
+            code == 1 && err.contains("Run \"ctxra init\" first"),
+            "{err}"
+        );
     }
 }
