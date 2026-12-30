@@ -185,7 +185,7 @@ Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra
 
 Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_PORT`, `CTXRA_UPSTREAM_URL`, `CTXRA_DAILY_USD`, `CTXRA_MONTHLY_USD`, `CTXRA_DAILY_TOKENS`, `CTXRA_MONTHLY_TOKENS`, `CTXRA_WARN_RATIO`, `CTXRA_DATA_DIR`) < CLI flags.
 
-**Prices are estimates.** They are shipped to make the numbers useful on day one, not to be authoritative — override them for your contract, and treat the ledger as a budget signal, not an invoice. The Claude and OpenAI rows are the published standard rates of 2026-12-30. A row can add `longContext` (`overPromptTokens` plus the same four rates) for models that charge more for large prompts; set it to `null` to use one flat price.
+**Prices are estimates.** They are shipped to make the numbers useful on day one, not to be authoritative — override them for your contract, and treat the ledger as a budget signal, not an invoice. The Claude and OpenAI rows are the published standard rates of 2026-12-30. `cacheWritePerMTok` is the 5-minute rate; 1-hour cache writes are charged at twice `inputPerMTok`, as Anthropic bills them. A row can add `longContext` (`overPromptTokens` plus the same four rates) for models that charge more for large prompts; set it to `null` to use one flat price.
 
 ## Security & privacy
 
@@ -202,6 +202,8 @@ npm install
 npm test        # build + typecheck tests + node --test (unit + proxy integration)
 npm run build   # dist/ (CLI + library)
 ```
+
+[`BENCHMARKS.md`](BENCHMARKS.md) shows what real Claude Code sessions cost, and `bench/claude-code-logs.mjs` measures your own.
 
 Layout: `src/core/` (config, tokens, finops, handoff, handoff-store, secret-guard), `src/proxy/server.ts`, `src/cli.ts`, `tests/`.
 
