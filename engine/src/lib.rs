@@ -5,6 +5,7 @@
 //! guard patterns, proxy endpoints and HTTP headers.
 
 pub mod claude_audit;
+pub mod claude_connect;
 pub mod claude_log;
 pub mod cli;
 pub mod config;

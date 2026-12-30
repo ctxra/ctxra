@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { resolvePrice, type CtxraConfig } from './config.js';
-import { computeCostUsd, normalizeUsage, type NormalizedUsage } from './finops.js';
+import { computeCostUsd, dayKeyOf, normalizeUsage, type NormalizedUsage } from './finops.js';
 import { isRecord } from './tokens.js';
 
 export const AUDIT_DAYS = 30;
@@ -65,6 +65,11 @@ export interface LogAudit {
   idleRewrites: number;
   /** What those rewrites cost more than reading the context from a live cache. */
   idleExtraUsd: number;
+  activeDays: number;
+  /** Days whose usage was above a daily cap in the config. */
+  daysOverCap: number;
+  /** Tokens as the caps count them: without cache reads. */
+  cappedTokens: number;
 }
 
 interface LoggedResponse {
@@ -124,7 +129,8 @@ export function auditClaudeLogs(config: CtxraConfig, configDir: string, now: num
     }
   }
 
-  const audit: LogAudit = { logFiles: files.length, sessions: 0, responses: 0, costUsd: 0, cacheHitRatio: 0, idleRewrites: 0, idleExtraUsd: 0 };
+  const audit: LogAudit = { logFiles: files.length, sessions: 0, responses: 0, costUsd: 0, cacheHitRatio: 0, idleRewrites: 0, idleExtraUsd: 0, activeDays: 0, daysOverCap: 0, cappedTokens: 0 };
+  const days = new Map<string, { usd: number; tokens: number }>();
   const sessions = new Set<string>();
   let read = 0;
   let prompt = 0;
@@ -132,11 +138,18 @@ export function auditClaudeLogs(config: CtxraConfig, configDir: string, now: num
     if (at < since || at > now) continue;
     sessions.add(session);
     audit.responses += 1;
-    audit.costUsd += computeCostUsd(resolvePrice(config, model).price, usage);
+    const usd = computeCostUsd(resolvePrice(config, model).price, usage);
+    const tokens = usage.inputTokens + usage.cacheCreationTokens + usage.outputTokens;
+    audit.costUsd += usd;
+    audit.cappedTokens += tokens;
+    const day = days.get(dayKeyOf(at)) ?? { usd: 0, tokens: 0 };
+    days.set(dayKeyOf(at), { usd: day.usd + usd, tokens: day.tokens + tokens });
     read += usage.cacheReadTokens;
     prompt += promptOf(usage);
   }
   audit.sessions = sessions.size;
+  audit.activeDays = days.size;
+  audit.daysOverCap = [...days.values()].filter((day) => day.usd > config.budgets.dailyUsd || day.tokens > config.budgets.dailyTokens).length;
   audit.cacheHitRatio = read / Math.max(1, prompt);
 
   for (const timeline of timelines) {

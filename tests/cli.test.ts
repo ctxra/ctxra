@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runCli, type CliIO } from '../src/cli.js';
 import { findClaudeLog } from '../src/core/claude-log.js';
@@ -371,7 +372,7 @@ Your last 30 days (3 session logs, read on this computer only)
   Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
 An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
 
-Next: ctxra proxy
+Next: ctxra connect claude
 `,
   );
   assert.doesNotMatch(out, /secret plan|private|"s1"|work-a/);
@@ -382,7 +383,7 @@ test('audit --json: counts each response once, also when a resumed session copie
   const { out } = await cliWithEnv(tempDir(), { CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'audit', '--json');
   const { claude, costUsd, cacheHitRatio, idleExtraUsd, ...counts } = JSON.parse(out) as Record<string, any>;
   assert.deepEqual(claude, { found: false, version: null, baseUrl: 'default' });
-  assert.deepEqual(counts, { days: 30, logFiles: 3, sessions: 3, responses: 6, idleRewrites: 3 });
+  assert.deepEqual(counts, { days: 30, logFiles: 3, sessions: 3, responses: 6, idleRewrites: 3, activeDays: 2, daysOverCap: 0, cappedTokens: 403_500 });
   assert.deepEqual([costUsd, cacheHitRatio, idleExtraUsd].map((n: number) => n.toFixed(4)), ['2.9662', '0.2008', '2.0400']);
 });
 
@@ -408,4 +409,118 @@ test('audit: tells where Claude Code sends its requests', async () => {
   assert.equal(await settings('{}', { ANTHROPIC_BASE_URL: 'https://gateway.example' }), 'other');
   assert.equal(await settings(url('http://127.0.0.1:8787'), { ANTHROPIC_BASE_URL: 'https://gateway.example' }), 'proxy');
   assert.equal(await settings('{ broken'), 'unreadable');
+});
+
+const PROXY_URL = 'http://127.0.0.1:8787';
+
+/** A home folder with these Claude Code settings; null for no settings file. */
+function claudeHome(settings: string | null): { dir: string; file: string; files: () => string[] } {
+  const dir = tempDir();
+  const file = path.join(dir, '.claude', 'settings.json');
+  fs.mkdirSync(path.dirname(file));
+  if (settings !== null) fs.writeFileSync(file, settings, { mode: 0o600 });
+  return { dir, file, files: () => fs.readdirSync(path.dirname(file)).sort() };
+}
+
+test('connect and disconnect: the settings come back byte for byte, also when run twice', async () => {
+  const original = '{\n\t"model": "opus", "env": {},\n\t"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "true"}]}]}\n}';
+  const { dir, file, files } = claudeHome(original);
+  const first = await cli(dir, 'connect', 'claude');
+  assert.equal(first.code, 0);
+  assert.match(first.out, /Undo: ctxra disconnect claude/);
+  assert.doesNotMatch(first.out, /Warning/);
+  const connected = fs.readFileSync(file, 'utf8');
+  const { env, hooks, model } = JSON.parse(connected);
+  assert.deepEqual([model, env, hooks.UserPromptSubmit.length], ['opus', { ANTHROPIC_BASE_URL: PROXY_URL }, 2]);
+  assert.equal(files().length, 2); // the settings and one backup
+
+  assert.match((await cli(dir, 'connect', 'claude')).out, /already connected/);
+  assert.equal(fs.readFileSync(file, 'utf8'), connected);
+  assert.equal(files().length, 2);
+
+  assert.match((await cli(dir, 'disconnect', 'claude')).out, /is back to what it was/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(files(), ['settings.json']);
+  const again = await cli(dir, 'disconnect', 'claude');
+  assert.deepEqual([again.code, fs.readFileSync(file, 'utf8')], [0, original]);
+  assert.match(again.out, /not connected to Ctxra/);
+});
+
+test('disconnect: keeps what the user changed after connecting', async () => {
+  const { dir, file, files } = claudeHome('{"model": "opus"}');
+  await cli(dir, 'connect', 'claude');
+  const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+  settings.model = 'sonnet';
+  settings.env.OTHER = '1';
+  settings.hooks.UserPromptSubmit[0].hooks.push({ type: 'command', command: 'mine' });
+  fs.writeFileSync(file, JSON.stringify(settings));
+  assert.match((await cli(dir, 'disconnect', 'claude')).out, /changed after connecting[^]*still there/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+    model: 'sonnet',
+    env: { OTHER: '1' },
+    hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'mine' }] }] },
+  });
+  assert.equal(files().length, 2);
+});
+
+test('connect: without a settings file, disconnect removes the one it made', async () => {
+  const { dir, files } = claudeHome(null);
+  assert.match((await cli(dir, 'connect', 'claude')).out, /Backup: none/);
+  assert.deepEqual(files(), ['settings.json']);
+  await cli(dir, 'disconnect', 'claude');
+  assert.deepEqual(files(), []);
+});
+
+test('connect: changes nothing when that would not be safe', async () => {
+  const cases: Array<[settings: string, env: Record<string, string>, reason: RegExp]> = [
+    ['{"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}}', {}, /already points to another address/],
+    ['{}', { ANTHROPIC_BASE_URL: 'https://gateway.example' }, /already points to another address/],
+    ['{"env": {"CLAUDE_CODE_USE_BEDROCK": 1}}', {}, /CLAUDE_CODE_USE_BEDROCK is set/],
+    ['{"disableAllHooks": true}', {}, /disableAllHooks/],
+    ['{"hooks": []}', {}, /unexpected structure/],
+    ['[]', {}, /unexpected structure/],
+    ['{ broken', {}, /not valid JSON/],
+    // The config file can come with a cloned project.
+    ['{}', { CTXRA_HOST: 'proxy.example' }, /not an address of this computer/],
+  ];
+  for (const [settings, env, reason] of cases) {
+    const { dir, file, files } = claudeHome(settings);
+    const { code, err } = await cliWithEnv(dir, env, 'connect', 'claude');
+    assert.equal(code, 1, settings);
+    assert.match(err, /^Nothing was changed\. /);
+    assert.match(err, reason);
+    assert.equal(fs.readFileSync(file, 'utf8'), settings);
+    assert.deepEqual(files(), ['settings.json']);
+  }
+  assert.equal((await cli(tempDir(), 'connect')).code, 1);
+});
+
+test('connect: a linked settings file stays a link', async () => {
+  const { dir, file } = claudeHome(null);
+  const real = path.join(dir, 'dotfiles.json');
+  fs.writeFileSync(real, '{}');
+  fs.symlinkSync(real, file);
+  await cli(dir, 'connect', 'claude');
+  assert.match(fs.readFileSync(real, 'utf8'), /ANTHROPIC_BASE_URL/);
+  await cli(dir, 'disconnect', 'claude');
+  assert.ok(fs.lstatSync(file).isSymbolicLink());
+  assert.equal(fs.readFileSync(real, 'utf8'), '{}');
+});
+
+test('connect: the hook stops the prompt while the proxy is off', async () => {
+  const { dir, file } = claudeHome('{}');
+  await cliWithEnv(dir, { CTXRA_PORT: '9' }, 'connect', 'claude');
+  const { command } = JSON.parse(fs.readFileSync(file, 'utf8')).hooks.UserPromptSubmit[0].hooks[0];
+  const { stdout } = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+  const { decision, reason } = JSON.parse(stdout);
+  assert.equal(decision, 'block');
+  assert.match(reason, /ctxra proxy\. .*ctxra disconnect claude/);
+});
+
+test('connect: warns first when the last 30 days were above the caps', async () => {
+  const { dir } = claudeHome(null);
+  fs.cpSync(path.join(CLAUDE_HOME, 'projects'), path.join(dir, '.claude', 'projects'), { recursive: true });
+  const { out } = await cliWithEnv(dir, { CTXRA_DAILY_USD: '0.0001', CTXRA_MONTHLY_USD: '1' }, 'connect', 'claude');
+  assert.match(out, /^Warning: the proxy stops requests above a cap\n  You were above the daily cap \(.* on (\d+) of \1 days\.\n  Your last 30 days \(\$2\.97, /);
 });
