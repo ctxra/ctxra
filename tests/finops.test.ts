@@ -59,6 +59,7 @@ test('normalizeUsage: Anthropic message_start + message_delta fields', () => {
     outputTokens: 200,
     cacheReadTokens: 8000,
     cacheCreationTokens: 500,
+    cacheCreation1hTokens: 0,
     cacheReported: true,
   });
 });
@@ -85,6 +86,7 @@ test('normalizeUsage: OpenAI Responses usage and missing/garbage usage', () => {
     outputTokens: 0,
     cacheReadTokens: 0,
     cacheCreationTokens: 0,
+    cacheCreation1hTokens: 0,
     cacheReported: false,
   });
   assert.equal(normalizeUsage({ input_tokens: 'nope' }).inputTokens, 0);
@@ -290,6 +292,20 @@ test('normalizeUsage: OpenAI cache writes are part of the prompt', () => {
     prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 300 },
   });
   assert.deepEqual([usage.inputTokens, usage.cacheReadTokens, usage.cacheCreationTokens], [100, 600, 300]);
+});
+
+test('computeCostUsd: 1-hour cache writes cost twice the input rate', () => {
+  // Numbers from a real Claude Code session; 1.9141298 is the cost Claude Code itself reported.
+  const usage = normalizeUsage({
+    input_tokens: 631,
+    output_tokens: 18_602,
+    cache_read_input_tokens: 4_158_829,
+    cache_creation_input_tokens: 88_475,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 88_475 },
+  });
+  const price = defaultConfig().prices['claude-opus-5-5'];
+  assert.ok(price);
+  assert.equal(Number(computeCostUsd(price, usage).toFixed(7)), 1.9141298);
 });
 
 test('computeCostUsd: long-context rates apply to the whole request above the threshold', () => {

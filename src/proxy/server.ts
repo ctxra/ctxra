@@ -41,6 +41,7 @@ const USAGE_KEYS = [
   'output_tokens',
   'cache_read_input_tokens',
   'cache_creation_input_tokens',
+  'cache_creation',
   'prompt_tokens',
   'completion_tokens',
   'prompt_tokens_details',
