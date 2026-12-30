@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="Ctxra" src="assets/logo-light.svg" width="380">
+  </picture>
+</p>
+
 # Ctxra
 
 **Token FinOps, loop guard, and session handoff for coding agents — local-first, one proxy, zero cloud.**
