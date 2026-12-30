@@ -15,10 +15,13 @@ jobs:
     strategy:
       matrix:
         include:
+          # Temporary workaround for GitHub macOS arm64 hosted runner capacity shortage;
+          # switch back to `macos-26` when capacity recovers.
+          # aarch64 is cross-compiled from the Intel runner (both targets share the macOS SDK).
           - target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-26-intel
           - target: x86_64-apple-darwin
-            os: macos-26
+            os: macos-26-intel # native Intel runner
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04 # the oldest image, so the binary runs on glibc 2.35 and newer
     runs-on: ${{ matrix.os }}
@@ -33,7 +36,8 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" engine/Cargo.toml
       - run: rustup target add "$TARGET"
       - run: cargo test --locked
-        if: matrix.target != 'x86_64-apple-darwin'
+        # Tests run on the native Intel and Linux builds; the cross-compiled arm64 target skips them.
+        if: matrix.target != 'aarch64-apple-darwin'
         working-directory: engine
       - run: cargo build --release --locked --target "$TARGET"
         working-directory: engine
