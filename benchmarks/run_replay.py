@@ -287,7 +287,7 @@ def replay(requests, binary, repeat):
     try:
         for _ in range(repeat):
             folder = tempfile.mkdtemp(prefix="ctxra-replay-")
-            subprocess.run([*binary, "init"], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([*binary, "init"], cwd=folder, check=True, stdout=subprocess.DEVNULL, env={**os.environ, "HOME": folder, "CLAUDE_CONFIG_DIR": folder})
             prices = json.loads(Path(folder, ".ctxra", "config.json").read_text())["prices"]
             process, proxy_port = start_proxy(binary, folder, upstream_port)
             try:
@@ -524,7 +524,7 @@ def main():
         raise SystemExit(f"{binary[-1]} not found. Build it first: cargo build --release --manifest-path engine/Cargo.toml")
     if args.handoff:
         with tempfile.TemporaryDirectory() as folder:
-            subprocess.run([*binary, "init"], cwd=folder, check=True, capture_output=True)
+            subprocess.run([*binary, "init"], cwd=folder, check=True, capture_output=True, env={**os.environ, "HOME": folder, "CLAUDE_CONFIG_DIR": folder})
             prices = json.loads(Path(folder, ".ctxra", "config.json").read_text())["prices"]
         compare_handoff(args.handoff, binary, prices, parse_time(args.until) if args.until else float("inf"))
     elif args.claude_log:

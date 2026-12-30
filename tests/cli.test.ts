@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runCli, type CliIO } from '../src/cli.js';
 import { findClaudeLog } from '../src/core/claude-log.js';
 
@@ -12,7 +13,9 @@ interface Captured {
   err: string;
 }
 
-async function cli(cwd: string, ...args: string[]): Promise<Captured> {
+const cli = (cwd: string, ...args: string[]): Promise<Captured> => cliWithEnv(cwd, {}, ...args);
+
+async function cliWithEnv(cwd: string, env: Record<string, string>, ...args: string[]): Promise<Captured> {
   let out = '';
   let err = '';
   const io: Partial<CliIO> = {
@@ -23,6 +26,7 @@ async function cli(cwd: string, ...args: string[]): Promise<Captured> {
     stderr: (text) => {
       err += text;
     },
+    env: { HOME: cwd, ...env }, // never the real home folder: init and audit read the session logs in it
     now: () => Date.parse('2026-12-30T01:00:00.000Z'),
   };
   const code = await runCli(args, io);
@@ -339,4 +343,69 @@ test('handoff auto: says so when there is nothing to draft from', async () => {
   const empty = await cli(dir, 'handoff', 'auto', '--session', 'empty.jsonl');
   assert.equal(empty.code, 1);
   assert.match(empty.err, /no user request to hand off/);
+});
+
+const CLAUDE_HOME = fileURLToPath(new URL('../../tests/fixtures/claude-home', import.meta.url));
+
+/** A stand-in for the real client: tests must not depend on what is installed. */
+function fakeClaude(dir: string): string {
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\necho "2.1.358 (Claude Code)"\n', { mode: 0o755 });
+  return bin;
+}
+
+test('init ends with a four-line summary of the last 30 days and changes nothing of Claude Code', async () => {
+  const dir = tempDir();
+  const before = fs.readdirSync(CLAUDE_HOME);
+  const { code, out } = await cliWithEnv(dir, { PATH: fakeClaude(dir), CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'init');
+  assert.equal(code, 0);
+  assert.equal(
+    out.slice(out.indexOf('Claude Code 2.1.358')),
+    `Claude Code 2.1.358 · not connected to Ctxra yet
+
+Your last 30 days (3 session logs, read on this computer only)
+  Sessions / responses       3 / 6
+  Cost at API list prices    $2.97
+  Prompt-cache hit rate      20.1%
+  Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
+An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
+
+Next: ctxra proxy
+`,
+  );
+  assert.doesNotMatch(out, /secret plan|private|"s1"|work-a/);
+  assert.deepEqual(fs.readdirSync(CLAUDE_HOME), before);
+});
+
+test('audit --json: counts each response once, also when a resumed session copied it', async () => {
+  const { out } = await cliWithEnv(tempDir(), { CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'audit', '--json');
+  const { claude, costUsd, cacheHitRatio, idleExtraUsd, ...counts } = JSON.parse(out) as Record<string, any>;
+  assert.deepEqual(claude, { found: false, version: null, baseUrl: 'default' });
+  assert.deepEqual(counts, { days: 30, logFiles: 3, sessions: 3, responses: 6, idleRewrites: 3 });
+  assert.deepEqual([costUsd, cacheHitRatio, idleExtraUsd].map((n: number) => n.toFixed(4)), ['2.9662', '0.2008', '2.0400']);
+});
+
+test('audit: explains itself when there is no log and no client', async () => {
+  const { code, out } = await cli(tempDir(), 'audit');
+  assert.equal(code, 0);
+  assert.match(out, /Claude Code was not found on PATH · not connected/);
+  assert.match(out, /No Claude Code sessions from the last 30 days/);
+  assert.match(out, /Next: ctxra proxy/);
+});
+
+test('audit: tells where Claude Code sends its requests', async () => {
+  const settings = async (text: string, env: Record<string, string> = {}): Promise<string> => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, '.claude'));
+    fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), text);
+    return JSON.parse((await cliWithEnv(dir, env, 'audit', '--json')).out).claude.baseUrl;
+  };
+  const url = (value: string): string => JSON.stringify({ env: { ANTHROPIC_BASE_URL: value } });
+  assert.equal(await settings('{}'), 'default');
+  assert.equal(await settings(url('http://localhost:8787/')), 'proxy');
+  assert.equal(await settings(url('https://gateway.example')), 'other');
+  assert.equal(await settings('{}', { ANTHROPIC_BASE_URL: 'https://gateway.example' }), 'other');
+  assert.equal(await settings(url('http://127.0.0.1:8787'), { ANTHROPIC_BASE_URL: 'https://gateway.example' }), 'proxy');
+  assert.equal(await settings('{ broken'), 'unreadable');
 });

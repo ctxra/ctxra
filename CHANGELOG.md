@@ -13,6 +13,7 @@ The first release: a local proxy for coding agents that records what each sessio
 - **Benchmarks** that call no API: what your own Claude Code logs cost ([#4](https://github.com/ctxra/ctxra/pull/4)), and replays with and without the proxy ([#6](https://github.com/ctxra/ctxra/pull/6)).
 - **One-line installer** with a checksum check, a Homebrew formula, and a release workflow for macOS arm64, macOS x64 and Linux x64 ([#7](https://github.com/ctxra/ctxra/pull/7)). The installer works once this version is published.
 - **Idle-cache guard**: warns when you continue a session after its prompt cache expired, with the extra cost. It can pause that request once if you turn that on ([#8](https://github.com/ctxra/ctxra/pull/8), [#9](https://github.com/ctxra/ctxra/pull/9)).
+- **A summary of your last 30 days** at the end of `ctxra init`, and in `ctxra audit`: sessions, cost at API list prices, cache hit rate, and the cost of rebuilding expired caches. It reads the Claude Code logs on your computer and calls no API.
 - **`ctxra handoff auto`**: drafts a handoff packet from a local Claude Code session log without calling a model ([#11](https://github.com/ctxra/ctxra/pull/11)).
 - **Secret guard for requests**: `off` (default), `warn` or `block`, with an audit log that never holds the secret ([#12](https://github.com/ctxra/ctxra/pull/12)).
 
