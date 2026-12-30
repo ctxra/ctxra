@@ -14,7 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-26]
+        # Temporary, like in release.yml: back to `macos-26` (arm64) when GitHub has capacity again.
+        os: [ubuntu-22.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
