@@ -1,0 +1,65 @@
+# Pushing a tag like v0.1.0 builds the binaries and publishes a GitHub release.
+# Running it by hand only builds them, so a release can be rehearsed.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-26
+          - target: x86_64-apple-darwin
+            os: macos-26
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04 # the oldest image, so the binary runs on glibc 2.35 and newer
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" engine/Cargo.toml
+      - run: rustup target add "$TARGET"
+      - run: cargo test --locked
+        if: matrix.target != 'x86_64-apple-darwin'
+        working-directory: engine
+      - run: cargo build --release --locked --target "$TARGET"
+        working-directory: engine
+      - run: sh scripts/package.sh "engine/target/$TARGET/release/ctxra" "$TARGET" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: Write the Homebrew formula for this version
+        run: sh scripts/formula.sh "${GITHUB_REF_NAME#v}" out > out/ctxra.rb
+      - run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes

@@ -5,13 +5,14 @@ Five minutes from zero to a metered, budget-capped agent session.
 ## 1. Install
 
 ```bash
-# npm (once published)
-npx ctxra init
+# one line, once a release is published
+curl -fsSL https://raw.githubusercontent.com/ctxra/ctxra/main/scripts/install.sh | sh
 
-# from source
+# from source (Rust)
 git clone https://github.com/ctxra/ctxra
-cd ctxra && npm install && npm run build
-node dist/cli.js init
+cargo install --locked --path ctxra/engine
+
+ctxra init
 ```
 
 `init` writes `.ctxra/config.json`. Commit it; it contains budgets and prices, not secrets. The ledger (`.ctxra/usage.jsonl`) and handoffs (`.ctxra/handoffs.jsonl`) stay out of git via `.gitignore`.
@@ -19,8 +20,8 @@ node dist/cli.js init
 ## 2. Start the proxy
 
 ```bash
-npx ctxra proxy
-# or: node dist/cli.js proxy --port 8787 --daily-usd 10 --warn-ratio 0.75
+ctxra proxy
+# or: ctxra proxy --port 8787 --daily-usd 10 --warn-ratio 0.75
 ```
 
 ```
@@ -39,7 +40,7 @@ ctxra proxy v0.1.0
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 
 # OpenAI / Codex CLI / OpenAI SDK
-node dist/cli.js proxy --upstream https://api.openai.com --port 8788
+ctxra proxy --upstream https://api.openai.com --port 8788
 export OPENAI_BASE_URL=http://127.0.0.1:8788/v1
 ```
 
@@ -48,7 +49,7 @@ Auth headers pass through untouched — Ctxra never stores your key.
 ## 4. Read the numbers
 
 ```bash
-npx ctxra metrics
+ctxra metrics
 ```
 
 The layout looks like this (the numbers are made up):
@@ -78,16 +79,16 @@ Ctxra metrics · live proxy http://127.0.0.1:8787
 ## 5. Hand off to the next agent
 
 ```bash
-cp node_modules/ctxra/examples/handoff.json .   # or write your own
-npx ctxra handoff create --file handoff.json
+cp ctxra/examples/handoff.json .   # from the clone, or write your own
+ctxra handoff create --file handoff.json
 ```
 
 Output is the packet as Markdown — paste it as the first message in Cursor or Codex. It is validated (schema, entry shapes, `token_budget_exceeded`) and secrets are masked before it is stored.
 
 ```bash
-npx ctxra handoff list                 # newest first
-npx ctxra handoff show ho_20261230_ab12cd --format json
-npx ctxra handoff validate packet.json # exit 1 when invalid
+ctxra handoff list                 # newest first
+ctxra handoff show ho_20261230_ab12cd --format json
+ctxra handoff validate packet.json # exit 1 when invalid
 ```
 
 ## 6. Tune the caps

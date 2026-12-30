@@ -8,18 +8,50 @@
 
 # Ctxra
 
-**Token FinOps, loop guard, and session handoff for coding agents — local-first, one proxy, zero cloud.**
+**See what every coding-agent session costs, cap the spend, and stop runaway loops. One small program on your own computer.**
 
-Claude Code, Cursor, Codex, and whatever agent ships next month all burn tokens in the dark: nobody sees the per-session cost until the invoice, agents silently loop on the same failing tool call, and every new session re-reads the same 40k-token context to relearn what the last one already knew. Ctxra sits in front of your model API and on your machine, and makes all three visible and controllable.
+## Measured
+
+| What | Result |
+| --- | --- |
+| Cost math against Claude Code's own numbers | 0.000% largest difference over 175 session totals |
+| Delay added per request (820 real requests replayed) | 2.10 ms p50, 5.79 ms p99 |
+| Tokens saved on those replayed sessions | None. Ctxra does not shrink requests yet; it meters, caps and stops loops |
+
+Where the money went in the same 175 sessions ($1,249 at API list prices):
+
+| Avoidable cost | Measured |
+| --- | --- |
+| Prompt cache written again after 60+ idle minutes | 59 times, $146.99, **11.8%** of the cost |
+| Identical tool results sent again in a session | **0.05%** of tool-result text |
+
+One developer's sessions on one computer, 2026-12-30, costs at API list prices. Conditions, limits and commands to repeat it: [`BENCHMARKS.md`](BENCHMARKS.md).
+
+Measure your own sessions, from a clone. It calls no API and prints totals only:
 
 ```bash
-npx ctxra proxy      # budget caps, loop guard, cache + spend metrics on 127.0.0.1:8787
-npx ctxra handoff    # ~2,000-token packet so the next agent picks up where the last one stopped
+npm install && npm run build && node benchmarks/claude-code-logs.mjs ~/.claude/projects
 ```
 
-- **No cloud, no account, no telemetry.** Everything is a local file.
-- **Provider-agnostic.** Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses shapes.
-- **Apache-2.0 core.** The proxy, FinOps engine, handoff format, and secret-masking hook are fully open. Team/enterprise control plane is a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ctxra/ctxra/main/scripts/install.sh | sh
+```
+
+macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the download's checksum and installs to `~/.local/bin`. It needs a [published release](https://github.com/ctxra/ctxra/releases); until there is one, [build from source](#other-ways-to-install).
+
+## Run
+
+```bash
+ctxra init                                            # caps and prices in .ctxra/config.json
+ctxra proxy &                                         # listens on 127.0.0.1:8787
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude       # work as usual, then: ctxra metrics
+```
+
+- **No cloud, no account, no telemetry.** Everything is a local file, and prompts are never stored.
+- **Works with agents that let you set the API address.** Tested with Claude Code 2.1.358. It speaks Anthropic Messages, OpenAI Chat Completions and OpenAI Responses.
+- **Apache-2.0 core.** Team features are a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
 
 ---
 
@@ -35,21 +67,21 @@ Three bottlenecks show up the moment a team runs more than one agent:
 
 Plus the metrics nobody measures: **prompt-cache hit ratio** and **duplicate-context ratio** — how much of the prefix you pay for was already sent in the last 30 minutes.
 
-## Install
+## Other ways to install
 
 ```bash
-# from npm (once published)
-npx ctxra init
-npx ctxra proxy
+# Homebrew: builds the main branch until the first release
+brew tap ctxra/ctxra https://github.com/ctxra/ctxra
+brew install --HEAD ctxra/ctxra/ctxra
 
-# from source today
+# From source (Rust)
 git clone https://github.com/ctxra/ctxra
+cargo install --locked --path ctxra/engine
+
+# From source (Node.js 20+, the original TypeScript version)
 cd ctxra && npm install && npm run build
-node dist/cli.js init
 node dist/cli.js proxy
 ```
-
-Requires Node.js 20+. No native modules, no database server, no build toolchain beyond TypeScript.
 
 ## 60-second tour
 
@@ -83,7 +115,7 @@ x-ctxra-reasons: daily_usd_cap
 
 ```
 ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
-│ Claude Code │   │   Cursor    │   │    Codex    │
+│ Claude Code │   │    Codex    │   │ Your agent  │
 └──────┬──────┘   └──────┬──────┘   └──────┬──────┘
        └───────────┬─────┴───────────┬─────┘
                    ▼                 ▼
@@ -198,6 +230,7 @@ Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_POR
 ## Development
 
 ```bash
+(cd engine && cargo test)   # Rust engine
 npm install
 npm test        # build + typecheck tests + node --test (unit + proxy integration)
 npm run build   # dist/ (CLI + library)
