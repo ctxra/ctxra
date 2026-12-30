@@ -958,7 +958,7 @@ async fn handle_metered(
         );
         if paused {
             let message = format!(
-                "Ctxra paused this request once: {}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff create --session {}). Asking this session to write the packet costs the same as continuing.",
+                "Ctxra paused this request once: {}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff auto --session {}). Asking this session to write the packet costs the same as continuing.",
                 blocking[0].message,
                 decision.caller.session_id.as_deref().unwrap_or_default()
             );

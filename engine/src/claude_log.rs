@@ -99,8 +99,8 @@ struct TouchedFile {
     edits: u32,
 }
 
-/// The draft as a JSON object: project, goal, lastRequest, lastReply, touchedFiles and
-/// failedAttempts (both latest first). `None` when the log holds no user request.
+/// The draft as a JSON object: project, goal, lastRequest, lastReply, and touchedFiles,
+/// failedAttempts and recentCommands (all latest first). `None` when the log holds no user request.
 pub fn read_claude_log(log: &str) -> Option<Map<String, Value>> {
     let mut cwd = String::new();
     let mut title = String::new();
@@ -110,6 +110,7 @@ pub fn read_claude_log(log: &str) -> Option<Map<String, Value>> {
     let mut calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut files: Vec<TouchedFile> = Vec::new(); // latest last
     let mut failures: Vec<(String, Value)> = Vec::new();
+    let mut commands: Vec<String> = Vec::new(); // latest last
 
     for line in log.split('\n') {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -159,6 +160,8 @@ pub fn read_claude_log(log: &str) -> Option<Map<String, Value>> {
             };
             let key = canonical_json(&json!([name, input]));
             failures.retain(|(failed, _)| *failed != key);
+            let command = input["command"].as_str().filter(|_| name == "Bash");
+            commands.retain(|seen| Some(seen.as_str()) != command);
             if block["is_error"] == true {
                 if row.get("toolDenialKind").is_some() {
                     continue; // the user said no; nothing failed
@@ -177,6 +180,7 @@ pub fn read_claude_log(log: &str) -> Option<Map<String, Value>> {
                 failures.push((key, failure));
                 continue;
             }
+            commands.extend(command.map(str::to_string));
             let path = input["file_path"]
                 .as_str()
                 .or(input["notebook_path"].as_str());
@@ -233,6 +237,8 @@ pub fn read_claude_log(log: &str) -> Option<Map<String, Value>> {
     draft.insert("lastRequest".to_string(), json!(last_request));
     draft.insert("touchedFiles".to_string(), json!(touched));
     draft.insert("failedAttempts".to_string(), json!(failed));
+    commands.reverse();
+    draft.insert("recentCommands".to_string(), json!(commands));
     if let Some(project) = cwd.rsplit('/').next().filter(|name| !name.is_empty()) {
         draft.insert("project".to_string(), json!(project));
     }
@@ -258,6 +264,7 @@ fn clip(text: &Value, max: f64) -> String {
 pub fn fit_session_draft(draft: &Value) -> Value {
     let list = |field: &str| draft[field].as_array().cloned().unwrap_or_default();
     let (touched, failed) = (list("touchedFiles"), list("failedAttempts"));
+    let commands = list("recentCommands");
     let mut input = Map::new();
     for field in ["from", "to", "project", "tokenBudget"] {
         if let Some(value) = draft.get(field) {
@@ -278,6 +285,17 @@ pub fn fit_session_draft(draft: &Value) -> Value {
             next_steps.push(format!(
                 "The last session stopped here, in its own words: {}",
                 clip(&draft["lastReply"], 2000.0 * share)
+            ));
+        }
+        if !commands.is_empty() {
+            let shown: Vec<String> = commands
+                .iter()
+                .take((5.0 * share as f64).ceil() as usize)
+                .map(|command| format!("`{}`", clip(command, 120.0)))
+                .collect();
+            next_steps.push(format!(
+                "Commands that worked last, latest first: {}",
+                shown.join(", ")
             ));
         }
         next_steps.push(format!(

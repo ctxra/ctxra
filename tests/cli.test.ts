@@ -262,10 +262,10 @@ const SESSION_LOG = fs.readFileSync(new URL('../../tests/fixtures/claude-session
 
 const userRow = (text: string): string => JSON.stringify({ type: 'user', cwd: '/work/shop', message: { role: 'user', content: text } });
 
-test('handoff create --session: drafts a packet from a session log', async () => {
+test('handoff auto: drafts a packet from a session log', async () => {
   const dir = tempDir();
   fs.writeFileSync(path.join(dir, 'log.jsonl'), SESSION_LOG);
-  const created = await cli(dir, 'handoff', 'create', '--session', 'log.jsonl', '--format', 'json');
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'log.jsonl', '--format', 'json');
   assert.equal(created.code, 0, created.err);
   const packet = JSON.parse(created.out) as Record<string, any>;
   assert.equal(packet.goal, 'Refund endpoint');
@@ -282,25 +282,37 @@ test('handoff create --session: drafts a packet from a session log', async () =>
   assert.deepEqual(packet.nextSteps.map((next: { step: string }) => next.step), [
     'Continue from the last request: 환불 한도를 10만원으로 넣어 줘',
     'The last session stopped here, in its own words: 한도 검사를 넣었습니다. e2e는 아직 실패합니다.',
+    'Commands that worked last, latest first: `npm test`',
     'Check `git status` first: files changed by shell commands are not listed here.',
   ]);
   assert.match(created.err, /drafted from log\.jsonl without calling a model/);
   assert.match(created.err, /decisions are not in the log/);
 
-  const renamed = await cli(dir, 'handoff', 'create', '--session', 'log.jsonl', '--goal', 'Ship refunds', '--format', 'json');
+  const renamed = await cli(dir, 'handoff', 'auto', '--session', 'log.jsonl', '--goal', 'Ship refunds', '--format', 'json');
   assert.equal(JSON.parse(renamed.out).goal, 'Ship refunds');
 });
 
-test('handoff create --session: a long session fits the limit and a cut never exposes a secret', async () => {
+test('handoff auto: a long session fits the limit and a cut never exposes a secret', async () => {
   const dir = tempDir();
   // The 1,200-character cut lands inside the key.
   const secret = `sk-ant-api03-${'A1b2C3d4'.repeat(8)}`;
   fs.writeFileSync(path.join(dir, 'long.jsonl'), userRow(`${'x '.repeat(590)}${secret} ${'긴 요청 '.repeat(4000)}`));
-  const created = await cli(dir, 'handoff', 'create', '--session', 'long.jsonl', '--format', 'json');
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'long.jsonl', '--format', 'json');
   assert.equal(created.code, 0, created.err);
   assert.ok(JSON.parse(created.out).tokenBudget.remaining >= 0);
   assert.doesNotMatch(created.out, /sk-ant-api03/);
   assert.doesNotMatch(fs.readFileSync(path.join(dir, '.ctxra', 'handoffs.jsonl'), 'utf8'), /sk-ant-api03/);
+});
+
+test('handoff auto: masks .env lines quoted anywhere in the last request', async () => {
+  const dir = tempDir();
+  const lines = 'Use this file:\nPORT=1\nDB_PASSWORD=abc12345\n     3\tADMIN_TOKEN=zyx98765';
+  fs.writeFileSync(path.join(dir, 'env.jsonl'), userRow(lines));
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'env.jsonl');
+  assert.equal(created.code, 0, created.err);
+  assert.match(created.err, /masked/);
+  assert.doesNotMatch(created.out, /abc12345|zyx98765/);
+  assert.match(created.out, /PORT=1/);
 });
 
 test('findClaudeLog: finds the newest log of a folder, or a session id in any project', () => {
@@ -317,18 +329,14 @@ test('findClaudeLog: finds the newest log of a folder, or a session id in any pr
   assert.equal(findClaudeLog('../-work-my-shop/old-1', config, '/work/other'), null);
 });
 
-test('handoff create --session: says so when there is nothing to draft from', async () => {
+test('handoff auto: says so when there is nothing to draft from', async () => {
   const dir = tempDir();
-  const missing = await cli(dir, 'handoff', 'create', '--session', 'missing.jsonl');
+  const missing = await cli(dir, 'handoff', 'auto', '--session', 'missing.jsonl');
   assert.equal(missing.code, 1);
   assert.match(missing.err, /No Claude Code session log for "missing\.jsonl"/);
 
   fs.writeFileSync(path.join(dir, 'empty.jsonl'), '');
-  const empty = await cli(dir, 'handoff', 'create', '--session', 'empty.jsonl');
+  const empty = await cli(dir, 'handoff', 'auto', '--session', 'empty.jsonl');
   assert.equal(empty.code, 1);
   assert.match(empty.err, /no user request to hand off/);
-
-  const both = await cli(dir, 'handoff', 'create', '--session', 'latest', '--file', 'a.json');
-  assert.equal(both.code, 1);
-  assert.match(both.err, /Use either --file or --session, not both/);
 });

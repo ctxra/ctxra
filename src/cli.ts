@@ -67,7 +67,7 @@ GLOBAL OPTIONS
 Run \`ctxra <command> --help\` for command-specific options.
 `;
 
-const HANDOFF_HELP = `Usage: ctxra handoff <create|show|list|validate> [options]
+const HANDOFF_HELP = `Usage: ctxra handoff <create|auto|show|list|validate> [options]
 
 Create a ~2,000-token handoff packet so the next agent (Claude Code → Cursor → Codex)
 starts with the goal, decisions, failed attempts, and next steps instead of re-reading
@@ -81,7 +81,7 @@ the whole session.
   ctxra handoff create --goal "Ship the proxy" [--from codex --to claude-code]
       Quick packet with only a goal.
 
-  ctxra handoff create --session latest
+  ctxra handoff auto [--session latest]
       Draft a packet from a Claude Code session log on this computer, without calling a model.
       Takes latest (this folder), a session id from \`ctxra metrics\`, or a .jsonl file.
 
@@ -423,7 +423,7 @@ export function formatMetricsReport(
       const state = s.expiresInMinutes > 0 ? `cache expires in ${s.expiresInMinutes} min` : 'cache expired';
       lines.push(`    ${s.sessionId.padEnd(36)} ${state} · continuing ${s.expiresInMinutes > 0 ? 'later ' : ''}costs about ${fmtUsd(s.extraUsd)} extra`);
     }
-    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff create --session <id>');
+    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>');
   }
   lines.push('');
 
@@ -576,6 +576,8 @@ async function cmdHandoff(args: string[], io: CliIO): Promise<number> {
   switch (sub) {
     case 'create':
       return cmdHandoffCreate(rest, io);
+    case 'auto':
+      return cmdHandoffCreate(rest, io, true);
     case 'show':
       return cmdHandoffShow(rest, io);
     case 'list':
@@ -595,13 +597,20 @@ function openHandoffStore(io: CliIO, values: OptionValues): HandoffStore | null 
   return new HandoffStore(path.join(dataDir, 'handoffs.jsonl'));
 }
 
-async function cmdHandoffCreate(args: string[], io: CliIO): Promise<number> {
-  const usage = `Usage: ctxra handoff create (--file <handoff.json> | --goal <text> | --session <id>) [options]
+/** `handoff create`, or `handoff auto` when the input is a session log. */
+async function cmdHandoffCreate(args: string[], io: CliIO, auto = false): Promise<number> {
+  const head = auto
+    ? `Usage: ctxra handoff auto [--session <id>] [options]
+
+Options:
+  --session <id>       Claude Code session log: latest (default), a session id, or a .jsonl file
+  --goal <text>        Replace the goal taken from the log`
+    : `Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
 
 Options:
   --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)
-  --goal <text>        Quick goal without an input file
-  --session <id>       Draft from a Claude Code session log: latest, a session id, or a .jsonl file
+  --goal <text>        Quick goal without an input file`;
+  const usage = `${head}
   --from <agent>       Sending agent (default: claude-code, or "from" in the input)
   --to <agent>         Receiving agent
   --project <name>     Project label
@@ -616,9 +625,8 @@ Options:
   const parsed = parseOptions(
     args,
     {
-      file: { type: 'string' },
+      [auto ? 'session' : 'file']: { type: 'string' },
       goal: { type: 'string' },
-      session: { type: 'string' },
       from: { type: 'string' },
       to: { type: 'string' },
       project: { type: 'string' },
@@ -653,13 +661,9 @@ Options:
 
   const fileFlag = strOpt(parsed.values, 'file');
   const goalFlag = strOpt(parsed.values, 'goal');
-  const sessionFlag = strOpt(parsed.values, 'session');
-  if (fileFlag !== undefined && sessionFlag !== undefined) {
-    io.stderr(`Use either --file or --session, not both.\n\n${usage}`);
-    return 1;
-  }
+  const sessionFlag = auto ? (strOpt(parsed.values, 'session') ?? 'latest') : undefined;
   if (fileFlag === undefined && goalFlag === undefined && sessionFlag === undefined) {
-    io.stderr(`Provide --file <handoff.json> or --goal <text> or --session <id>.\n\n${usage}`);
+    io.stderr(`Provide --file <handoff.json> or --goal <text>.\n\n${usage}`);
     return 1;
   }
 

@@ -182,7 +182,7 @@ ctxra init                                   create .ctxra/config.json
 ctxra proxy [--port 8787] [--upstream URL]   run the metering proxy
 ctxra metrics [--json|--prometheus]          live proxy metrics, or the local ledger
 ctxra handoff create|show|list|validate      handoff packets
-ctxra handoff create --session latest        draft one from a Claude Code session log, without a model
+ctxra handoff auto                           draft one from a Claude Code session log, without a model
 ```
 
 `ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--data-dir`, `--quiet`.
@@ -207,7 +207,7 @@ Claude's prompt cache lives for one hour (or five minutes). Continue a large ses
 - The first late request gets `x-ctxra-action: warn`, a log line and the header above. **Claude Code does not show response headers,** so look at the log or `ctxra metrics`.
 - Set `"idleGuard": { "pauseOnExpired": true }` to be asked in the agent itself: the first late request is stopped once with a message that shows the cost, and sending again continues. Nothing is dropped or rewritten.
 
-To start fresh instead, draft the packet with `ctxra handoff create --session latest` (or a session id from `ctxra metrics`). It copies the title, last request, last reply, edited files and unresolved tool failures from the Claude Code log on your computer, without calling a model. The log does not list decisions or files changed by shell commands, so read the packet and add those before you paste it. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) has the simulated upper limit.
+To start fresh instead, draft the packet with `ctxra handoff auto` in the project folder (or `--session <id>` from `ctxra metrics`). It copies the title, last request, last reply, edited files, last commands and unresolved tool failures from the Claude Code log on your computer, without calling a model. The log does not list decisions or files changed by shell commands, so read the packet and add those before you paste it. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) compares both choices on real logs, with what is still unknown.
 
 ## Configuration
 

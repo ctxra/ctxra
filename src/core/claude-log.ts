@@ -18,6 +18,8 @@ export interface SessionDraft {
   touchedFiles: TouchedFile[];
   /** Tool calls that failed and did not succeed later, latest first. */
   failedAttempts: FailedAttempt[];
+  /** Shell commands whose last run succeeded, latest first. */
+  recentCommands: string[];
 }
 
 /** The folder Claude Code keeps the logs of `cwd` in. */
@@ -72,6 +74,7 @@ export function readClaudeLog(log: string): SessionDraft | null {
   const calls = new Map<string, { name: string; input: Record<string, unknown> }>();
   const files = new Map<string, { written: boolean; edits: number }>();
   const failures = new Map<string, FailedAttempt>();
+  const commands = new Set<string>();
 
   for (const line of log.split('\n')) {
     let row: unknown;
@@ -105,6 +108,8 @@ export function readClaudeLog(log: string): SessionDraft | null {
       if (!call) continue;
       const key = canonicalJson([call.name, call.input]);
       failures.delete(key);
+      const command = call.name === 'Bash' && typeof call.input.command === 'string' ? call.input.command : undefined;
+      if (command !== undefined) commands.delete(command);
       if (block.is_error === true) {
         if (row.toolDenialKind !== undefined) continue; // the user said no; nothing failed
         const what = [call.input.command, call.input.file_path, call.input.pattern, call.input.url].find((v) => typeof v === 'string');
@@ -112,6 +117,7 @@ export function readClaudeLog(log: string): SessionDraft | null {
         failures.set(key, { attempt: what === undefined ? call.name : `${call.name}: ${what}`, ...(error === '' ? {} : { error }) });
         continue;
       }
+      if (command !== undefined) commands.add(command); // latest last
       const file = call.input.file_path ?? call.input.notebook_path;
       if (typeof file !== 'string' || !['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(call.name)) continue;
       const seen = files.get(file) ?? { written: false, edits: 0 };
@@ -131,6 +137,7 @@ export function readClaudeLog(log: string): SessionDraft | null {
       change: [written ? 'written' : '', edits > 0 ? `edited ${times(edits)}` : ''].filter(Boolean).join(', '),
     })),
     failedAttempts: [...failures.values()].reverse(),
+    recentCommands: [...commands].reverse(),
   };
   const project = cwd.split('/').pop();
   if (project) draft.project = project;
@@ -155,6 +162,10 @@ export function fitSessionDraft(draft: SessionDraft, base: Pick<HandoffInput, 'f
     const nextSteps = [`Continue from the last request: ${clip(draft.lastRequest, 1200 * share)}`];
     if (draft.lastReply !== undefined) {
       nextSteps.push(`The last session stopped here, in its own words: ${clip(draft.lastReply, 2000 * share)}`);
+    }
+    if (draft.recentCommands.length > 0) {
+      const shown = draft.recentCommands.slice(0, Math.ceil(5 * share)).map((command) => `\`${clip(command, 120)}\``);
+      nextSteps.push(`Commands that worked last, latest first: ${shown.join(', ')}`);
     }
     nextSteps.push(
       `Check \`git status\` first: ${omitted > 0 ? `${omitted} more edited files and ` : ''}files changed by shell commands are not listed here.`,
