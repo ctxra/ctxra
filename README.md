@@ -39,7 +39,7 @@ npm install && npm run build && node benchmarks/claude-code-logs.mjs ~/.claude/p
 curl -fsSL https://raw.githubusercontent.com/ctxra/ctxra/main/scripts/install.sh | sh
 ```
 
-macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the download's checksum and installs to `~/.local/bin`. It needs a [published release](https://github.com/ctxra/ctxra/releases); until there is one, [build from source](#other-ways-to-install).
+macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the download's checksum and installs the latest release, [`v0.1.0`](https://github.com/ctxra/ctxra/releases/tag/v0.1.0), to `~/.local/bin`. To pin a version, set `CTXRA_VERSION=0.1.0`; to build from source instead, see [other ways to install](#other-ways-to-install).
 
 ## Run
 
@@ -71,9 +71,8 @@ Plus the metrics nobody measures: **prompt-cache hit ratio** and **duplicate-con
 ## Other ways to install
 
 ```bash
-# Homebrew: builds the main branch until the first release
-brew tap ctxra/ctxra https://github.com/ctxra/ctxra
-brew install --HEAD ctxra/ctxra/ctxra
+# Homebrew: prebuilt binary from the v0.1.0 release (no tap repository yet)
+brew install --formula https://github.com/ctxra/ctxra/releases/download/v0.1.0/ctxra.rb
 
 # From source (Rust)
 git clone https://github.com/ctxra/ctxra

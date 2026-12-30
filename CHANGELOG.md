@@ -2,7 +2,7 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
-## v0.1.0 (not released yet)
+## v0.1.0 (2026-12-30)
 
 The first release: a local proxy for coding agents that records what each session costs, stops runaway loops, and helps you hand work to a new session. The Rust engine (`engine/`) and the TypeScript engine (`src/`) behave the same, apart from the small differences listed in [#5](https://github.com/ctxra/ctxra/pull/5).
 
@@ -11,7 +11,7 @@ The first release: a local proxy for coding agents that records what each sessio
 - **Rust engine**, a port of the TypeScript core ([#1](https://github.com/ctxra/ctxra/pull/1)).
 - **Cost per session and subagent**, from the ids that Claude Code sends in its request headers ([#3](https://github.com/ctxra/ctxra/pull/3)).
 - **Benchmarks** that call no API: what your own Claude Code logs cost ([#4](https://github.com/ctxra/ctxra/pull/4)), and replays with and without the proxy ([#6](https://github.com/ctxra/ctxra/pull/6)).
-- **One-line installer** with a checksum check, a Homebrew formula, and a release workflow for macOS arm64, macOS x64 and Linux x64 ([#7](https://github.com/ctxra/ctxra/pull/7)). The installer works once this version is published.
+- **One-line installer** with a checksum check, a Homebrew formula, and a release workflow for macOS arm64, macOS x64 and Linux x64 ([#7](https://github.com/ctxra/ctxra/pull/7)).
 - **Idle-cache guard**: warns when you continue a session after its prompt cache expired, with the extra cost. It can pause that request once if you turn that on ([#8](https://github.com/ctxra/ctxra/pull/8), [#9](https://github.com/ctxra/ctxra/pull/9)).
 - **`ctxra connect claude`** sends Claude Code through the proxy, with a backup and a hook that explains itself when the proxy is off. `ctxra disconnect claude` puts the settings back byte for byte.
 - **A summary of your last 30 days** at the end of `ctxra init`, and in `ctxra audit`: sessions, cost at API list prices, cache hit rate, and the cost of rebuilding expired caches. It reads the Claude Code logs on your computer and calls no API. When those days were above your caps, it suggests higher ones; `ctxra audit --apply-caps` sets them.
