@@ -203,7 +203,7 @@ npm test        # build + typecheck tests + node --test (unit + proxy integratio
 npm run build   # dist/ (CLI + library)
 ```
 
-[`BENCHMARKS.md`](BENCHMARKS.md) shows what real Claude Code sessions cost, and `bench/claude-code-logs.mjs` measures your own.
+[`BENCHMARKS.md`](BENCHMARKS.md) shows what real Claude Code sessions cost, and `benchmarks/claude-code-logs.mjs` measures your own. `benchmarks/run_replay.py` replays sessions with and without the proxy.
 
 Layout: `src/core/` (config, tokens, finops, handoff, handoff-store, secret-guard), `src/proxy/server.ts`, `src/cli.ts`, `tests/`.
 
