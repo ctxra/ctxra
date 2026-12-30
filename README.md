@@ -29,7 +29,7 @@ Three bottlenecks show up the moment a team runs more than one agent:
 
 | Problem | What it costs | What Ctxra does |
 | --- | --- | --- |
-| Invisible spend per model | Surprise invoices, no chargeback, no idea which prompt is expensive | Per-request token + USD metering against a configurable price table, with daily/monthly caps that **warn** and then **block** |
+| Invisible spend per session/agent/model | Surprise invoices, no chargeback, no idea which prompt is expensive | Per-request token + USD metering against a configurable price table, with daily/monthly caps that **warn** and then **block** |
 | Runaway loops | An agent retries the same tool call 40 times at full context cost | Loop guard that blocks the same request, or the same tool call with the same result, repeated in a row |
 | Cold-start re-explaining | Every handoff burns tokens and a human's patience | A standard ~2,000-token handoff packet (`goal`, `touchedFiles`, `decisions`, `failedAttempts`, `nextSteps`) validated before it is handed over |
 
@@ -110,11 +110,12 @@ Everything Ctxra decides is a pure function of the request body, the config, and
 | Prompt/output tokens | Provider-reported usage when available; otherwise a deterministic estimate (≈4 ASCII chars/token, 1 token per CJK character), marked `usageEstimated` in the ledger. Interrupted streams are charged for what was already produced |
 | Cost | Configurable price table (`prices` in config), longest-prefix match on the model id, `default` row for unknown models — every number is labelled an estimate |
 | Budget verdict | `allow` → `warn` at `warnRatio` of any cap → `block` above any cap. Caps: daily/monthly tokens and USD, resetting at local midnight / month start. Cache reads count toward the USD caps only, not the token caps |
-| Loop detection | Rolling window (default 64 requests / 10 min). Same full request ≥3× → warn, ≥5× → block. Same tool call **with the same result** ≥3× → warn, ≥5× in a row → block. Repeating a call between other work (re-running tests after each edit) only warns |
+| Loop detection | Rolling window (default 64 requests / 10 min). Same full request ≥3× → warn, ≥5× → block. Same tool call **with the same result** ≥3× → warn, ≥5× in a row → block. Repeating a call between other work (re-running tests after each edit) only warns. Each session and subagent is counted on its own |
+| Session and subagent spend | The ids Claude Code sends in its request headers (`x-claude-code-session-id`, `x-claude-code-agent-id`), or a `session-id` header. Requests without one are listed as `unattributed`, so sessions always add up to the total |
 | Prompt-cache rate | Provider-reported `cache_read / (input + cache_read + cache_creation)` when the API reports it; otherwise an estimate from prefixes resent within 30 minutes |
 | Duplicate context | Prefix tokens (system + tools + all messages except the last) that were already seen in the last 30 minutes — i.e. context you paid for twice |
 
-The ledger is append-only JSONL: token counts, cost, outcome, `usageEstimated`, budget and loop verdicts, and hashes of the request and its prefix. No prompt text, no completions, no API keys.
+The ledger is append-only JSONL: token counts, cost, outcome, `usageEstimated`, session and subagent ids, budget and loop verdicts, and hashes of the request and its prefix. No prompt text, no completions, no API keys.
 
 ### B — Secret guard (`src/core/secret-guard.ts`)
 
@@ -158,7 +159,7 @@ ctxra handoff create|show|list|validate      handoff packets
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Liveness, upstream, uptime, budget ratios, pricing provenance |
-| `GET /metrics` | Full JSON snapshot (requests, tokens, cost, cache, duplication, loops, budget, per-model) |
+| `GET /metrics` | Full JSON snapshot (requests, tokens, cost, cache, duplication, loops, budget, per-model, per-session) |
 | `GET /metrics?format=prometheus` | Prometheus text exposition for Grafana/Alertmanager |
 | `POST /v1/messages`, `/v1/chat/completions`, `/v1/responses` | Metered and guarded (JSON and SSE) |
 | anything else | Transparent passthrough (`x-ctxra: passthrough`) |
@@ -189,7 +190,7 @@ Precedence: defaults < config file < `CTXRA_*` environment variables (`CTXRA_POR
 ## Security & privacy
 
 - **Local-first.** No telemetry, no analytics, no outbound calls except the ones your agent was already making.
-- **The ledger stores metadata only:** hashes, token counts, cost, timing. Never prompt text, completions, or credentials.
+- **The ledger stores metadata only:** hashes, token counts, cost, timing, session and subagent ids. Never prompt text, completions, or credentials.
 - **Secrets are masked** in handoff packets before they touch disk.
 - **The proxy binds to `127.0.0.1`** by default; if you change `--host`, put it behind your own network controls.
 - The proxy forwards your auth headers untouched and never logs them.
@@ -223,7 +224,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 - **v0.1 (this release)** — local proxy, FinOps engine, loop guard, handoff packets, secret-mask hook.
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
-- **v0.3** — per-agent and per-project attribution, CSV/JSON export, cost dashboards.
+- **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.
 
 ## License
