@@ -726,6 +726,99 @@ async fn loop_guard_blocks_the_same_request_at_the_cap_without_hitting_upstream(
 
 /* -------------------------------- passthrough ----------------------------- */
 
+/// A proxy that starts with a ledger whose session last wrote 200,000 tokens to the 1-hour cache two hours ago.
+async fn start_with_expired_session(idle_guard: Value) -> (RunningProxy, FakeUpstream) {
+    let upstream = fake_upstream(false, None).await;
+    let dir = temp_dir("idle");
+    let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
+    let record = json!({
+        "ts": two_hours_ago.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "model": "claude-opus-5-5",
+        "sessionId": "s1",
+        "outcome": "completed",
+        "cacheCreationTokens": 200_000,
+        "cacheCreation1hTokens": 200_000,
+    });
+    std::fs::create_dir_all(dir.join(".ctxra")).unwrap();
+    std::fs::write(dir.join(".ctxra/usage.jsonl"), format!("{record}\n")).unwrap();
+    let mut config = config_with(json!({
+        "budgets": {"dailyTokens": 1e9, "monthlyTokens": 1e9},
+        "idleGuard": idle_guard,
+    }));
+    config.proxy.port = 0;
+    config.proxy.upstream_url = upstream.url.clone();
+    let proxy = start_proxy_server(ProxyOptions {
+        config,
+        engine: None,
+        data_dir: None,
+        cwd: Some(dir),
+        logger: None,
+        now: None,
+        host: None,
+        port: None,
+    })
+    .await
+    .unwrap();
+    (proxy, upstream)
+}
+
+async fn send_as_s1(proxy: &RunningProxy, text: &str) -> reqwest::Response {
+    let mut body = message_body(&format!("{text} {}", "word".repeat(210_000)));
+    body["model"] = json!("claude-opus-5-5");
+    reqwest::Client::new()
+        .post(format!("{}/v1/messages", proxy.url))
+        .header("content-type", "application/json")
+        .header("x-claude-code-session-id", "s1")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn idle_guard_warns_in_a_header_and_forwards_the_request_unchanged_by_default() {
+    let (proxy, upstream) = start_with_expired_session(json!({})).await;
+    let warned = send_as_s1(&proxy, "hello again").await;
+    assert_eq!(warned.status(), 200);
+    assert_eq!(
+        warned.headers()["x-ctxra-cache-ttl-warn"],
+        "expired; idle-minutes=120; ttl-minutes=60; tokens=200000; extra-usd=1.56"
+    );
+    let sent: Value = serde_json::from_str(&upstream.hits.lock().unwrap()[0].body).unwrap();
+    assert_eq!(
+        sent["messages"][0]["content"],
+        format!("hello again {}", "word".repeat(210_000))
+    );
+    let next = send_as_s1(&proxy, "next").await;
+    assert!(!next.headers().contains_key("x-ctxra-cache-ttl-warn"));
+    proxy.close().await;
+    upstream.handle.abort();
+}
+
+#[tokio::test]
+async fn idle_guard_pauses_once_with_a_status_agents_do_not_retry() {
+    let (proxy, upstream) = start_with_expired_session(json!({"pauseOnExpired": true})).await;
+    let paused = send_as_s1(&proxy, "hello again").await;
+    assert_eq!(paused.status(), 403);
+    assert_eq!(paused.headers()["x-should-retry"], "false");
+    assert_eq!(paused.headers()["x-ctxra-reasons"], "cache_expired");
+    let body: Value = paused.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "ctxra_paused");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("about $1.56 extra. Send it again to continue"),
+        "{message}"
+    );
+    assert_eq!(upstream.hits.lock().unwrap().len(), 0);
+
+    assert_eq!(send_as_s1(&proxy, "yes, continue").await.status(), 200);
+    assert_eq!(upstream.hits.lock().unwrap().len(), 1);
+    let idle = metrics_json(&proxy.url).await["idle"].clone();
+    assert_eq!((&idle["paused"], &idle["warned"]), (&json!(1), &json!(1)));
+    proxy.close().await;
+    upstream.handle.abort();
+}
+
 #[tokio::test]
 async fn get_passthrough_forwards_non_metered_paths_transparently() {
     let h = start_harness(json!({}), false, None).await;

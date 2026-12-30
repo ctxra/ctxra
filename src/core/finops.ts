@@ -379,12 +379,24 @@ export function cleanId(value: unknown): string | null {
   return typeof value === 'string' && /^[A-Za-z0-9._:@-]{1,128}$/.test(value) ? value : null;
 }
 
+/** Whether the prompt cache of the session behind a request has expired, and what that costs. */
+export interface IdleCheck {
+  action: Action;
+  idleMs: number;
+  ttlMs: number;
+  /** Tokens that have to be written to the cache again. */
+  tokens: number;
+  /** What writing them costs on top of reading them from the cache; 0 when there is nothing to report. */
+  extraUsd: number;
+}
+
 export interface PreflightResult {
   caller: Caller;
   action: Action;
   reasons: DecisionReason[];
   features: RequestFeatures;
   loop: LoopCheck;
+  idle: IdleCheck;
   budget: BudgetCheck;
   now: number;
 }
@@ -429,6 +441,9 @@ export interface UsageRecord {
   cacheHitRatio: number | null;
   loopAction: Action;
   loopRepeats: number;
+  idleAction: Action;
+  /** Estimated extra cost of continuing after the cache expired; 0 when it had not. */
+  idleExtraUsd: number;
   duplicatePrefix: boolean;
   prefixTokens: number;
   promptTokensEst: number;
@@ -447,6 +462,20 @@ export interface SessionUsage extends ModelUsage {
   lastAt: string;
   /** The same totals split by subagent id; `main` is the session's own agent. */
   agents: Record<string, ModelUsage>;
+}
+
+/** A session whose cache expired in the last day, or is about to. */
+export interface IdleSession {
+  sessionId: string;
+  /** null for the session's main agent. */
+  agentId: string | null;
+  model: string;
+  lastAt: string;
+  ttlMinutes: number;
+  /** Minutes until the cache is gone; 0 when it already is. */
+  expiresInMinutes: number;
+  tokens: number;
+  extraUsd: number;
 }
 
 /** Session key for requests that carried no session id. */
@@ -472,6 +501,8 @@ export interface FinOpsSnapshot {
   };
   duplicateContext: { prefixTokens: number; duplicateTokens: number; duplicateRatio: number; repeatedRequests: number };
   loops: { detected: number; warned: number; blocked: number };
+  /** `extraUsd` is an estimate for the requests that went through after the cache expired. */
+  idle: { warned: number; paused: number; extraUsd: number; sessions: IdleSession[] };
   budget: {
     action: Action;
     reasons: DecisionReason[];
@@ -519,6 +550,10 @@ function fmtAmount(isUsd: boolean, value: number): string {
   return `${Math.round(value).toLocaleString('en-US')} tok`;
 }
 
+const MINUTE_MS = 60_000;
+const CACHE_TTL_5M_MS = 5 * MINUTE_MS;
+const CACHE_TTL_1H_MS = 60 * MINUTE_MS;
+const IDLE_SESSION_SHOWN_MS = 24 * CACHE_TTL_1H_MS;
 const PREFIX_TTL_MS = 30 * 60_000;
 const MAX_SEEN_PREFIXES = 1000;
 
@@ -533,6 +568,25 @@ interface LoopEntry {
   caller: Caller;
   requestHash: string;
   stepHash: string | null;
+}
+
+/** What a session's agent last had in the prompt cache. */
+interface CachedContext {
+  sessionId: string;
+  agentId: string | null;
+  model: string;
+  at: number;
+  ttlMs: number;
+  tokens: number;
+  /** Ctxra's own estimate for that prompt, to compare the next prompt with. */
+  promptTokensEst: number;
+  /** The user was already asked once since the cache expired. */
+  paused: boolean;
+}
+
+/** Caches belong to one model; subagents have their own. */
+function contextKey(sessionId: string, agentId: string | null, model: string): string {
+  return JSON.stringify([sessionId, agentId, model]);
 }
 
 interface Bucket {
@@ -566,6 +620,9 @@ interface Totals {
   loopsDetected: number;
   loopsWarned: number;
   loopsBlocked: number;
+  idleWarned: number;
+  idlePaused: number;
+  idleExtraUsd: number;
 }
 
 function emptyTotals(): Totals {
@@ -593,6 +650,9 @@ function emptyTotals(): Totals {
     loopsDetected: 0,
     loopsWarned: 0,
     loopsBlocked: 0,
+    idleWarned: 0,
+    idlePaused: 0,
+    idleExtraUsd: 0,
   };
 }
 
@@ -609,6 +669,7 @@ function parseUsageRecord(raw: unknown): UsageRecord | null {
     raw.outcome === 'blocked' ? 'blocked' : raw.outcome === 'error' ? 'error' : 'completed';
   const action: Action = raw.action === 'block' ? 'block' : raw.action === 'warn' ? 'warn' : 'allow';
   const loopAction: Action = raw.loopAction === 'block' ? 'block' : raw.loopAction === 'warn' ? 'warn' : 'allow';
+  const idleAction: Action = raw.idleAction === 'block' ? 'block' : raw.idleAction === 'warn' ? 'warn' : 'allow';
   const inputTokens = numOrZero(raw.inputTokens);
   const outputTokens = numOrZero(raw.outputTokens);
   const cacheReadTokens = numOrZero(raw.cacheReadTokens);
@@ -635,6 +696,8 @@ function parseUsageRecord(raw: unknown): UsageRecord | null {
     cacheHitRatio: typeof raw.cacheHitRatio === 'number' ? raw.cacheHitRatio : null,
     loopAction,
     loopRepeats: numOrZero(raw.loopRepeats),
+    idleAction,
+    idleExtraUsd: numOrZero(raw.idleExtraUsd),
     duplicatePrefix: raw.duplicatePrefix === true,
     prefixTokens: numOrZero(raw.prefixTokens),
     promptTokensEst: numOrZero(raw.promptTokensEst),
@@ -665,6 +728,7 @@ export class FinOpsEngine {
   private byModel: Record<string, ModelUsage>;
   private bySession: Map<string, ModelUsage & { firstAt: string; lastAt: string; agents: Map<string, ModelUsage> }>;
   private loopWindow: LoopEntry[];
+  private cachedContexts: Map<string, CachedContext>;
   private seenPrefixes: Map<string, number>;
 
   constructor(options: FinOpsEngineOptions) {
@@ -685,6 +749,7 @@ export class FinOpsEngine {
     this.byModel = {};
     this.bySession = new Map();
     this.loopWindow = [];
+    this.cachedContexts = new Map();
     this.seenPrefixes = new Map();
 
     this.loadLedger();
@@ -703,6 +768,7 @@ export class FinOpsEngine {
 
     const features = extractRequestFeatures(body, this.config);
     const loop = this.checkLoop(features, caller, now);
+    const idle = this.checkIdle(features, caller, now);
     const budget = this.evaluateBudget(now, {
       tokens: features.promptTokens,
       costUsd: features.estimatedInputCostUsd,
@@ -720,6 +786,14 @@ export class FinOpsEngine {
             : `Identical ${noun} repeated ${loop.repeats} times within the loop window`,
       });
     }
+    if (idle.action !== 'allow') {
+      const minutes = (ms: number): number => Math.floor(ms / MINUTE_MS);
+      reasons.push({
+        code: 'cache_expired',
+        action: idle.action,
+        message: `this session was idle for ${minutes(idle.idleMs)} min and its ${minutes(idle.ttlMs)}-min prompt cache has expired; continuing writes about ${idle.tokens} tokens again, about $${idle.extraUsd.toFixed(2)} extra`,
+      });
+    }
     reasons.push(...budget.reasons);
 
     const action: Action = reasons.some((r) => r.action === 'block')
@@ -728,7 +802,12 @@ export class FinOpsEngine {
         ? 'warn'
         : 'allow';
 
-    return { caller, action, reasons, features, loop, budget, now };
+    // Asked once: the next request of this session goes through, unless something else blocked this one.
+    if (idle.action === 'block' && !reasons.some((r) => r.action === 'block' && r.code !== 'cache_expired')) {
+      this.cachedContexts.get(contextKey(caller.sessionId ?? '', caller.agentId, features.model))!.paused = true;
+    }
+
+    return { caller, action, reasons, features, loop, idle, budget, now };
   }
 
   private checkLoop(features: RequestFeatures, caller: Caller, now: number): LoopCheck {
@@ -776,6 +855,69 @@ export class FinOpsEngine {
     else if (repeats >= cfg.repeatThreshold) action = 'warn';
 
     return { ...base, action, kind, repeats, requestRepeats, stepRepeats };
+  }
+
+  /** What it costs extra to write `tokens` to the cache again instead of reading them. */
+  private rewriteExtraUsd(context: CachedContext, tokens: number): number {
+    const { price } = resolvePrice(this.config, context.model);
+    const none = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
+    const cacheCreation1hTokens = context.ttlMs === CACHE_TTL_1H_MS ? tokens : 0;
+    return (
+      computeCostUsd(price, { ...none, cacheCreationTokens: tokens, cacheCreation1hTokens }) -
+      computeCostUsd(price, { ...none, cacheReadTokens: tokens })
+    );
+  }
+
+  private checkIdle(features: RequestFeatures, caller: Caller, now: number): IdleCheck {
+    const cfg = this.config.idleGuard;
+    const none: IdleCheck = { action: 'allow', idleMs: 0, ttlMs: 0, tokens: 0, extraUsd: 0 };
+    if (!cfg.enabled || caller.sessionId === null) return none;
+    const context = this.cachedContexts.get(contextKey(caller.sessionId, caller.agentId, features.model));
+    if (!context || now - context.at <= context.ttlMs) return none;
+
+    // A compacted or cleared session no longer sends all of its old context.
+    const kept = context.promptTokensEst > 0 ? Math.min(1, features.promptTokens / context.promptTokensEst) : 1;
+    const tokens = Math.floor(context.tokens * kept);
+    const extraUsd = this.rewriteExtraUsd(context, tokens);
+    if (extraUsd < cfg.minExtraUsd) return none;
+    const action = cfg.pauseOnExpired && !context.paused ? 'block' : 'warn';
+    return { action, idleMs: now - context.at, ttlMs: context.ttlMs, tokens, extraUsd };
+  }
+
+  /** Sessions the user may want to hand off before (or instead of) coming back to them. */
+  private idleSessions(now: number): IdleSession[] {
+    const cfg = this.config.idleGuard;
+    if (!cfg.enabled) return [];
+    const found: IdleSession[] = [];
+    for (const context of this.cachedContexts.values()) {
+      const idleMs = now - context.at;
+      if (idleMs < Math.min(cfg.warnAfterMinutes * MINUTE_MS, context.ttlMs) || idleMs > IDLE_SESSION_SHOWN_MS) continue;
+      const extraUsd = this.rewriteExtraUsd(context, context.tokens);
+      if (extraUsd < cfg.minExtraUsd) continue;
+      found.push({
+        sessionId: context.sessionId,
+        agentId: context.agentId,
+        model: context.model,
+        lastAt: new Date(context.at).toISOString(),
+        ttlMinutes: context.ttlMs / MINUTE_MS,
+        expiresInMinutes: Math.max(0, Math.ceil((context.ttlMs - idleMs) / MINUTE_MS)),
+        tokens: context.tokens,
+        extraUsd,
+      });
+    }
+    return found.sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt));
+  }
+
+  /** Remembers what the provider said is in the cache. Only Anthropic reports it with a known lifetime. */
+  private trackContext(record: UsageRecord): void {
+    const tokens = record.cacheReadTokens + record.cacheCreationTokens;
+    if (record.sessionId === null || tokens === 0 || !record.model.toLowerCase().includes('claude')) return;
+    const key = contextKey(record.sessionId, record.agentId, record.model);
+    let ttlMs = this.cachedContexts.get(key)?.ttlMs ?? (record.cacheCreationTokens > 0 ? CACHE_TTL_5M_MS : CACHE_TTL_1H_MS);
+    if (record.cacheCreation1hTokens > 0) ttlMs = CACHE_TTL_1H_MS;
+    else if (record.cacheReadTokens === 0) ttlMs = CACHE_TTL_5M_MS;
+    const { sessionId, agentId, model, promptTokensEst } = record;
+    this.cachedContexts.set(key, { sessionId, agentId, model, at: Date.parse(record.ts), ttlMs, tokens, promptTokensEst, paused: false });
   }
 
   /** Evaluate current usage (optionally plus a projection) against the caps. */
@@ -921,6 +1063,8 @@ export class FinOpsEngine {
       cacheHitRatio,
       loopAction: decision.loop.action,
       loopRepeats: decision.loop.repeats,
+      idleAction: decision.idle.action,
+      idleExtraUsd: Number(decision.idle.extraUsd.toFixed(10)),
       duplicatePrefix,
       prefixTokens,
       promptTokensEst: features.promptTokens,
@@ -973,6 +1117,14 @@ export class FinOpsEngine {
       t.loopsDetected += 1;
       t.loopsBlocked += 1;
     }
+
+    if (record.outcome === 'blocked') {
+      if (record.idleAction === 'block') t.idlePaused += 1;
+    } else if (record.idleAction === 'warn') {
+      t.idleWarned += 1;
+      t.idleExtraUsd += record.idleExtraUsd;
+    }
+    this.trackContext(record);
 
     const cappedTokens = Math.max(0, record.tokens - record.cacheReadTokens);
     if (record.dayKey === this.day.key) {
@@ -1111,6 +1263,7 @@ export class FinOpsEngine {
         repeatedRequests: t.repeatedPrefixRequests,
       },
       loops: { detected: t.loopsDetected, warned: t.loopsWarned, blocked: t.loopsBlocked },
+      idle: { warned: t.idleWarned, paused: t.idlePaused, extraUsd: t.idleExtraUsd, sessions: this.idleSessions(now) },
       budget: {
         action: budget.action,
         reasons: budget.reasons,

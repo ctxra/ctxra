@@ -31,6 +31,7 @@ ctxra proxy v0.1.0
   ledger      /repo/.ctxra/usage.jsonl
   budgets     day $25.00 / 2.00M tok · month $400.00 / 40.00M tok · warn at 80%
   loop guard  3 repeats → warn · 5 → block (window 10m)
+  idle guard  prompt cache expired and $1.00+ extra → warn
 ```
 
 ## 3. Point an agent at it
@@ -100,6 +101,9 @@ ctxra handoff validate packet.json # exit 1 when invalid
 | `budgets.warnRatio` | 0.8 | `warn` threshold; the request still goes through |
 | `loopGuard.repeatThreshold` / `blockThreshold` | 3 / 5 | Repeats of an identical request, or of a tool call with the same result; steps block only when repeated in a row |
 | `loopGuard.ttlMs` | 600000 | How long a repeat stays "the same loop" |
+| `idleGuard.minExtraUsd` | 1 | Say something only when continuing after the prompt cache expired costs at least this much extra |
+| `idleGuard.pauseOnExpired` | false | Stop that first late request once, with the cost in the message; sending again continues |
+| `idleGuard.warnAfterMinutes` | 50 | When `ctxra metrics` starts listing an idle session with a 1-hour cache |
 | `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
 
 Caps reset at local midnight and on the 1st of the month. If a cap is too tight during a long refactor, raise it in config rather than disabling the guard.
@@ -111,5 +115,6 @@ Caps reset at local midnight and on the 1st of the month. If a cap is too tight 
 | `EADDRINUSE` | Another proxy is on the port: `--port 8788` or stop it |
 | Everything blocks right after `init` | Caps are low for your workload — check `ctxra metrics` and raise `dailyUsd`/`dailyTokens` |
 | `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
+| `403 ctxra_paused` | You turned on `idleGuard.pauseOnExpired` and the session's prompt cache has expired. Send again to continue |
 | Costs look off | Prices are estimates by default; set your real rates under `prices`. Ledger rows with `usageEstimated: true` had no usage from the provider |
 | `502 ctxra_upstream_error` | Upstream unreachable/timeout — check `--upstream` and `proxy.timeoutMs` |

@@ -196,7 +196,17 @@ ctxra handoff create|show|list|validate      handoff packets
 | `POST /v1/messages`, `/v1/chat/completions`, `/v1/responses` | Metered and guarded (JSON and SSE) |
 | anything else | Transparent passthrough (`x-ctxra: passthrough`) |
 
-Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`, `x-ctxra-request-hash`.
+Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`, `x-ctxra-request-hash`, and `x-ctxra-cache-ttl-warn` when a session continues after its prompt cache expired.
+
+### Coming back to an idle session
+
+Claude's prompt cache lives for one hour (or five minutes). Continue a large session later than that and its whole context is written to the cache again. Ctxra knows from the provider's own usage numbers what each session last had in the cache, and tells you what coming back costs:
+
+- `ctxra metrics` lists sessions whose cache expired in the last day or is about to, with the extra cost.
+- The first late request gets `x-ctxra-action: warn`, a log line and the header above. **Claude Code does not show response headers,** so look at the log or `ctxra metrics`.
+- Set `"idleGuard": { "pauseOnExpired": true }` to be asked in the agent itself: the first late request is stopped once with a message that shows the cost, and sending again continues. Nothing is dropped or rewritten.
+
+To start fresh instead, write the packet yourself with `ctxra handoff create`. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) has the simulated upper limit.
 
 ## Configuration
 
@@ -208,6 +218,7 @@ Response headers carry the verdict back to the agent: `x-ctxra-action`, `x-ctxra
   "proxy": { "host": "127.0.0.1", "port": 8787, "upstreamUrl": "https://api.anthropic.com", "timeoutMs": 120000 },
   "budgets": { "dailyTokens": 2000000, "monthlyTokens": 40000000, "dailyUsd": 25, "monthlyUsd": 400, "warnRatio": 0.8 },
   "loopGuard": { "enabled": true, "windowSize": 64, "ttlMs": 600000, "repeatThreshold": 3, "blockThreshold": 5, "minStepChars": 24 },
+  "idleGuard": { "enabled": true, "warnAfterMinutes": 50, "minExtraUsd": 1, "pauseOnExpired": false },
   "prices": {
     "claude-sonnet-4-5": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 },
     "default": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 }
@@ -257,7 +268,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 ## Roadmap
 
-- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, handoff packets, secret-mask hook.
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret-mask hook.
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
 - **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.

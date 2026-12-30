@@ -69,6 +69,16 @@ export interface LoopGuardSettings {
   minStepChars: number;
 }
 
+export interface IdleGuardSettings {
+  enabled: boolean;
+  /** `ctxra metrics` lists a session as about to expire once it has been idle this long. */
+  warnAfterMinutes: number;
+  /** Only speak up when writing the context to the cache again costs at least this much more than reading it. */
+  minExtraUsd: number;
+  /** Stop the first request after the cache expired once, so the user can hand off instead. Sending again continues. */
+  pauseOnExpired: boolean;
+}
+
 export interface CtxraConfig {
   version: number;
   /** Directory (relative to the working dir, or absolute) holding usage.jsonl and handoffs.jsonl. */
@@ -76,6 +86,7 @@ export interface CtxraConfig {
   proxy: ProxySettings;
   budgets: BudgetCaps;
   loopGuard: LoopGuardSettings;
+  idleGuard: IdleGuardSettings;
   /** Model price table keyed by model id or longest-prefix key; `default` is the fallback. */
   prices: Record<string, ModelPrice>;
 }
@@ -85,6 +96,7 @@ export interface ConfigOverrides {
   proxy?: Partial<ProxySettings>;
   budgets?: Partial<BudgetCaps>;
   loopGuard?: Partial<LoopGuardSettings>;
+  idleGuard?: Partial<IdleGuardSettings>;
   prices?: Record<string, Partial<ModelPrice>>;
 }
 
@@ -125,6 +137,12 @@ export function defaultConfig(): CtxraConfig {
       repeatThreshold: 3,
       blockThreshold: 5,
       minStepChars: 24,
+    },
+    idleGuard: {
+      enabled: true,
+      warnAfterMinutes: 50,
+      minExtraUsd: 1,
+      pauseOnExpired: false,
     },
     // Published standard rates of 2026-12-30: platform.claude.com and developers.openai.com pricing pages.
     prices: {
@@ -264,6 +282,20 @@ export function mergeConfig(base: CtxraConfig, patch: unknown, source = 'config'
     if (l.repeatThreshold !== undefined) out.loopGuard.repeatThreshold = numberField(l.repeatThreshold, `${source}: loopGuard.repeatThreshold`, { integer: true, min: 1 });
     if (l.blockThreshold !== undefined) out.loopGuard.blockThreshold = numberField(l.blockThreshold, `${source}: loopGuard.blockThreshold`, { integer: true, min: 1 });
     if (l.minStepChars !== undefined) out.loopGuard.minStepChars = numberField(l.minStepChars, `${source}: loopGuard.minStepChars`, { integer: true, min: 0 });
+  }
+
+  if (patch.idleGuard !== undefined) {
+    if (!isRecord(patch.idleGuard)) throw new Error(`${source}: idleGuard must be an object`);
+    const g = patch.idleGuard;
+    for (const field of ['enabled', 'pauseOnExpired'] as const) {
+      const v = g[field];
+      if (v === undefined) continue;
+      if (typeof v !== 'boolean') throw new Error(`${source}: idleGuard.${field} must be a boolean`);
+      out.idleGuard[field] = v;
+    }
+    for (const field of ['warnAfterMinutes', 'minExtraUsd'] as const) {
+      if (g[field] !== undefined) out.idleGuard[field] = numberField(g[field], `${source}: idleGuard.${field}`, { min: 0 });
+    }
   }
 
   if (patch.prices !== undefined) {

@@ -359,6 +359,112 @@ test('loop guard: counts each agent on its own', () => {
   assert.equal(actions[4], 'block');
 });
 
+/* ------------------------------- idle guard ------------------------------- */
+
+const MINUTE = 60_000;
+
+/** An engine on a movable clock, and a request whose context is about `tokens` tokens. */
+function idleHarness(overrides: Parameters<typeof mergeConfig>[1] = {}, dataDir = tempDir()) {
+  const clock = { now: FIXED };
+  const engine = new FinOpsEngine({ config: configWith(overrides), cwd: dataDir, now: () => clock.now });
+  let turn = 0;
+  const request = (tokens: number, model = 'claude-opus-5-5') =>
+    body([{ role: 'user', content: `turn ${(turn += 1)} ${'word'.repeat(tokens)}` }], { model });
+  const main = { sessionId: 's1', agentId: null };
+  const ask = (tokens = 210_000, caller: { sessionId: string | null; agentId: string | null } = main, model?: string) =>
+    engine.preflight(request(tokens, model), caller);
+  const answer = (read: number, write: number, ttl: '1h' | '5m' = '1h', caller = main) =>
+    engine.record(ask(210_000, caller), {
+      outcome: 'completed',
+      usage: {
+        input_tokens: 1,
+        output_tokens: 1,
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: write,
+        cache_creation: { ephemeral_1h_input_tokens: ttl === '1h' ? write : 0 },
+      },
+    });
+  return { engine, clock, ask, answer, dataDir };
+}
+
+const BIG_BUDGET = { budgets: { dailyTokens: 1e9, monthlyTokens: 1e9, dailyUsd: 1e6, monthlyUsd: 1e6 } };
+
+test('idle guard: warns on the first request after the 1-hour cache expired', () => {
+  const { engine, clock, ask, answer } = idleHarness(BIG_BUDGET);
+  answer(0, 200_000);
+  clock.now += 40 * MINUTE;
+  answer(200_000, 0); // a cache read keeps the cache alive and its lifetime at one hour
+  clock.now += 60 * MINUTE;
+  assert.equal(ask().action, 'allow');
+
+  clock.now += MINUTE;
+  const late = ask();
+  assert.equal(late.action, 'warn');
+  assert.deepEqual(late.reasons.map((r) => r.code), ['cache_expired']);
+  assert.match(late.reasons[0]!.message, /idle for 61 min and its 60-min .* about 200000 tokens again, about \$1\.56 extra/);
+  assert.equal(Number(late.idle.extraUsd.toFixed(6)), 1.56); // 200k tokens at $8 instead of $0.20 per 1M
+
+  engine.record(late, { outcome: 'completed', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 200_000 } });
+  const { idle } = engine.snapshot();
+  assert.deepEqual([idle.warned, idle.paused, Number(idle.extraUsd.toFixed(6))], [1, 0, 1.56]);
+  assert.equal(ask().action, 'allow');
+});
+
+test('idle guard: stays quiet for another agent, another model, a small context, or no session id', () => {
+  const { clock, ask, answer } = idleHarness(BIG_BUDGET);
+  answer(0, 200_000);
+  clock.now += 3 * 60 * MINUTE;
+  assert.equal(ask(210_000, { sessionId: 's1', agentId: 'a1' }).action, 'allow');
+  assert.equal(ask(210_000, { sessionId: 's2', agentId: null }).action, 'allow');
+  assert.equal(ask(210_000, { sessionId: null, agentId: null }).action, 'allow');
+  assert.equal(ask(210_000, undefined, 'claude-haiku-5-5').action, 'allow');
+  assert.equal(ask(20_000).action, 'allow'); // compacted: the old context is not sent again
+  assert.equal(ask().action, 'warn');
+});
+
+test('idle guard: a 5-minute cache expires after 5 minutes and costs less to write', () => {
+  const { clock, ask, answer } = idleHarness({ ...BIG_BUDGET, idleGuard: { minExtraUsd: 0.5 } });
+  answer(0, 200_000, '5m');
+  clock.now += 6 * MINUTE;
+  assert.equal(Number(ask().idle.extraUsd.toFixed(6)), 0.96); // $5 instead of $0.20 per 1M
+});
+
+test('idle guard: pauseOnExpired stops one request and lets the next one through', () => {
+  const { engine, clock, ask, answer } = idleHarness({ ...BIG_BUDGET, idleGuard: { pauseOnExpired: true } });
+  answer(0, 200_000);
+  for (const round of [1, 2]) {
+    clock.now += 2 * 60 * MINUTE;
+    const paused = ask();
+    assert.equal(paused.action, 'block');
+    engine.record(paused, { outcome: 'blocked', httpStatus: 403 });
+    assert.equal(ask().action, 'warn');
+    answer(0, 200_000); // the cache is back, so the next expiry asks again
+    assert.equal(engine.snapshot().idle.paused, round);
+  }
+});
+
+test('idle guard: metrics list sessions before and after they expire, also after a restart', () => {
+  const first = idleHarness(BIG_BUDGET);
+  first.answer(0, 200_000);
+  const { engine, clock } = idleHarness(BIG_BUDGET, first.dataDir);
+  const at = (minutes: number) => {
+    clock.now = FIXED + minutes * MINUTE;
+    return engine.snapshot().idle.sessions.map((s) => [s.sessionId, s.expiresInMinutes, s.tokens, Number(s.extraUsd.toFixed(6))]);
+  };
+  assert.deepEqual(at(49), []);
+  assert.deepEqual(at(50), [['s1', 10, 200_000, 1.56]]);
+  assert.deepEqual(at(300), [['s1', 0, 200_000, 1.56]]);
+  assert.deepEqual(at(25 * 60), []);
+});
+
+test('idle guard: can be disabled', () => {
+  const { engine, clock, ask, answer } = idleHarness({ ...BIG_BUDGET, idleGuard: { enabled: false } });
+  answer(0, 200_000);
+  clock.now += 3 * 60 * MINUTE;
+  assert.equal(ask().action, 'allow');
+  assert.deepEqual(engine.snapshot().idle.sessions, []);
+});
+
 test('preflight: loop guard can be disabled', () => {
   const engine = engineFor({ loopGuard: { enabled: false } });
   const same = body([{ role: 'user', content: 'again and again and again' }]);

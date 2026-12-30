@@ -718,6 +718,20 @@ pub fn clean_id(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether the prompt cache of the session behind a request has expired, and what that costs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleCheck {
+    pub action: Action,
+    pub idle_ms: i64,
+    pub ttl_ms: i64,
+    /// Tokens that have to be written to the cache again.
+    pub tokens: u64,
+    /// What writing them costs on top of reading them from the cache; 0 when there is nothing to report.
+    #[serde(serialize_with = "ser_js_f64")]
+    pub extra_usd: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreflightResult {
@@ -727,6 +741,7 @@ pub struct PreflightResult {
     pub features: RequestFeatures,
     #[serde(rename = "loop")]
     pub loop_check: LoopCheck,
+    pub idle: IdleCheck,
     pub budget: BudgetCheck,
     pub now: i64,
 }
@@ -784,6 +799,10 @@ pub struct UsageRecord {
     pub loop_action: Action,
     #[serde(serialize_with = "ser_js_f64")]
     pub loop_repeats: f64,
+    pub idle_action: Action,
+    /// Estimated extra cost of continuing after the cache expired; 0 when it had not.
+    #[serde(serialize_with = "ser_js_f64")]
+    pub idle_extra_usd: f64,
     pub duplicate_prefix: bool,
     #[serde(serialize_with = "ser_js_f64")]
     pub prefix_tokens: f64,
@@ -820,6 +839,34 @@ pub struct SessionUsage {
     pub last_at: String,
     /// The same totals split by subagent id; `main` is the session's own agent.
     pub agents: BTreeMap<String, ModelUsage>,
+}
+
+/// A session whose cache expired in the last day, or is about to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleSession {
+    pub session_id: String,
+    /// `None` for the session's main agent.
+    pub agent_id: Option<String>,
+    pub model: String,
+    pub last_at: String,
+    pub ttl_minutes: i64,
+    /// Minutes until the cache is gone; 0 when it already is.
+    pub expires_in_minutes: i64,
+    pub tokens: u64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub extra_usd: f64,
+}
+
+/// `extra_usd` is an estimate for the requests that went through after the cache expired.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleSnapshot {
+    pub warned: u64,
+    pub paused: u64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub extra_usd: f64,
+    pub sessions: Vec<IdleSession>,
 }
 
 /// Session key for requests that carried no session id.
@@ -920,6 +967,9 @@ pub struct FinOpsSnapshot {
     pub cache: CacheSnapshot,
     pub duplicate_context: DuplicateContext,
     pub loops: LoopsSnapshot,
+    /// Absent from older proxies.
+    #[serde(default)]
+    pub idle: Option<IdleSnapshot>,
     pub budget: SnapshotBudget,
     pub by_model: BTreeMap<String, ModelUsage>,
     /// Adds up to the overall totals. Absent from older proxies.
@@ -939,6 +989,21 @@ struct LoopEntry {
     request_hash: String,
     step_hash: Option<String>,
 }
+
+/// What a session's agent last had in the prompt cache.
+#[derive(Clone)]
+struct CachedContext {
+    at: i64,
+    ttl_ms: i64,
+    tokens: u64,
+    /// Ctxra's own estimate for that prompt, to compare the next prompt with.
+    prompt_tokens_est: f64,
+    /// The user was already asked once since the cache expired.
+    paused: bool,
+}
+
+/// Session, subagent and model: caches belong to one model, and subagents have their own.
+type ContextKey = (String, Option<String>, String);
 
 #[derive(Clone)]
 struct Bucket {
@@ -973,8 +1038,15 @@ struct Totals {
     loops_detected: u64,
     loops_warned: u64,
     loops_blocked: u64,
+    idle_warned: u64,
+    idle_paused: u64,
+    idle_extra_usd: f64,
 }
 
+const MINUTE_MS: i64 = 60_000;
+const CACHE_TTL_5M_MS: i64 = 5 * MINUTE_MS;
+const CACHE_TTL_1H_MS: i64 = 60 * MINUTE_MS;
+const IDLE_SESSION_SHOWN_MS: i64 = 24 * CACHE_TTL_1H_MS;
 const PREFIX_TTL_MS: i64 = 30 * 60_000;
 const MAX_SEEN_PREFIXES: usize = 1000;
 
@@ -1015,6 +1087,7 @@ struct EngineState {
     by_model: BTreeMap<String, ModelUsage>,
     by_session: BTreeMap<String, SessionUsage>,
     loop_window: VecDeque<LoopEntry>,
+    cached_contexts: BTreeMap<ContextKey, CachedContext>,
     seen_prefixes: PrefixMap,
 }
 
@@ -1046,6 +1119,11 @@ fn resolve_from(cwd: &Path, path: &Path) -> PathBuf {
     } else {
         cwd.join(path)
     }
+}
+
+fn context_key(caller: &Caller, model: &str) -> Option<ContextKey> {
+    let session_id = caller.session_id.clone()?;
+    Some((session_id, caller.agent_id.clone(), model.to_string()))
 }
 
 impl FinOpsEngine {
@@ -1113,6 +1191,7 @@ impl FinOpsEngine {
             by_model: BTreeMap::new(),
             by_session: BTreeMap::new(),
             loop_window: VecDeque::new(),
+            cached_contexts: BTreeMap::new(),
             seen_prefixes: PrefixMap::default(),
         };
 
@@ -1146,6 +1225,7 @@ impl FinOpsEngine {
 
         let features = extract_request_features(body, &self.config);
         let loop_check = self.check_loop(&mut st, &features, &caller, now);
+        let idle = self.check_idle(&st, &features, &caller, now);
         let budget = self.evaluate_budget(
             &st,
             Some(Projection {
@@ -1180,6 +1260,19 @@ impl FinOpsEngine {
                 });
             }
         }
+        if idle.action != Action::Allow {
+            reasons.push(DecisionReason {
+                code: "cache_expired".to_string(),
+                action: idle.action,
+                message: format!(
+                    "this session was idle for {} min and its {}-min prompt cache has expired; continuing writes about {} tokens again, about ${:.2} extra",
+                    idle.idle_ms / MINUTE_MS,
+                    idle.ttl_ms / MINUTE_MS,
+                    idle.tokens,
+                    idle.extra_usd
+                ),
+            });
+        }
         reasons.extend(budget.reasons.iter().cloned());
 
         let action = if reasons.iter().any(|r| r.action == Action::Block) {
@@ -1190,15 +1283,154 @@ impl FinOpsEngine {
             Action::Allow
         };
 
+        // Asked once: the next request of this session goes through, unless something else blocked this one.
+        let other_block = reasons
+            .iter()
+            .any(|r| r.action == Action::Block && r.code != "cache_expired");
+        if idle.action == Action::Block && !other_block {
+            if let Some(context) = context_key(&caller, &features.model)
+                .and_then(|key| st.cached_contexts.get_mut(&key))
+            {
+                context.paused = true;
+            }
+        }
+
         PreflightResult {
             caller,
             action,
             reasons,
             features,
             loop_check,
+            idle,
             budget,
             now,
         }
+    }
+
+    /// What it costs extra to write `tokens` to the cache again instead of reading them.
+    fn rewrite_extra_usd(&self, model: &str, ttl_ms: i64, tokens: u64) -> f64 {
+        let price = resolve_price(&self.config, model).price;
+        let write = NormalizedUsage {
+            cache_creation_tokens: tokens,
+            cache_creation_1h_tokens: if ttl_ms == CACHE_TTL_1H_MS { tokens } else { 0 },
+            ..NormalizedUsage::zero()
+        };
+        let read = NormalizedUsage {
+            cache_read_tokens: tokens,
+            ..NormalizedUsage::zero()
+        };
+        compute_cost_usd_for(&price, &write) - compute_cost_usd_for(&price, &read)
+    }
+
+    fn check_idle(
+        &self,
+        st: &EngineState,
+        features: &RequestFeatures,
+        caller: &Caller,
+        now: i64,
+    ) -> IdleCheck {
+        let cfg = &self.config.idle_guard;
+        let none = IdleCheck {
+            action: Action::Allow,
+            idle_ms: 0,
+            ttl_ms: 0,
+            tokens: 0,
+            extra_usd: 0.0,
+        };
+        let context = context_key(caller, &features.model)
+            .filter(|_| cfg.enabled)
+            .and_then(|key| st.cached_contexts.get(&key))
+            .filter(|context| now - context.at > context.ttl_ms);
+        let Some(context) = context else {
+            return none;
+        };
+
+        // A compacted or cleared session no longer sends all of its old context.
+        let kept = if context.prompt_tokens_est > 0.0 {
+            (features.prompt_tokens as f64 / context.prompt_tokens_est).min(1.0)
+        } else {
+            1.0
+        };
+        let tokens = (context.tokens as f64 * kept).floor() as u64;
+        let extra_usd = self.rewrite_extra_usd(&features.model, context.ttl_ms, tokens);
+        if extra_usd < cfg.min_extra_usd {
+            return none;
+        }
+        IdleCheck {
+            action: if cfg.pause_on_expired && !context.paused {
+                Action::Block
+            } else {
+                Action::Warn
+            },
+            idle_ms: now - context.at,
+            ttl_ms: context.ttl_ms,
+            tokens,
+            extra_usd,
+        }
+    }
+
+    /// Sessions the user may want to hand off before (or instead of) coming back to them.
+    fn idle_sessions(&self, st: &EngineState, now: i64) -> Vec<IdleSession> {
+        let cfg = &self.config.idle_guard;
+        let mut found: Vec<IdleSession> = Vec::new();
+        if !cfg.enabled {
+            return found;
+        }
+        for ((session_id, agent_id, model), context) in &st.cached_contexts {
+            let idle_ms = now - context.at;
+            let shown_from = (cfg.warn_after_minutes * MINUTE_MS as f64).min(context.ttl_ms as f64);
+            if (idle_ms as f64) < shown_from || idle_ms > IDLE_SESSION_SHOWN_MS {
+                continue;
+            }
+            let extra_usd = self.rewrite_extra_usd(model, context.ttl_ms, context.tokens);
+            if extra_usd < cfg.min_extra_usd {
+                continue;
+            }
+            let left_ms = (context.ttl_ms - idle_ms).max(0);
+            found.push(IdleSession {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                model: model.clone(),
+                last_at: iso_string(context.at),
+                ttl_minutes: context.ttl_ms / MINUTE_MS,
+                expires_in_minutes: (left_ms + MINUTE_MS - 1) / MINUTE_MS,
+                tokens: context.tokens,
+                extra_usd,
+            });
+        }
+        found.sort_by(|a, b| b.last_at.cmp(&a.last_at));
+        found
+    }
+
+    /// Remembers what the provider said is in the cache. Only Anthropic reports it with a known lifetime.
+    fn track_context(&self, st: &mut EngineState, record: &UsageRecord) {
+        let tokens = (record.cache_read_tokens + record.cache_creation_tokens) as u64;
+        if tokens == 0 || !record.model.to_lowercase().contains("claude") {
+            return;
+        }
+        let Some(session_id) = record.session_id.clone() else {
+            return;
+        };
+        let key = (session_id, record.agent_id.clone(), record.model.clone());
+        let ttl_ms = if record.cache_creation_1h_tokens > 0.0 {
+            CACHE_TTL_1H_MS
+        } else if record.cache_read_tokens == 0.0 {
+            CACHE_TTL_5M_MS
+        } else if let Some(context) = st.cached_contexts.get(&key) {
+            context.ttl_ms
+        } else if record.cache_creation_tokens > 0.0 {
+            CACHE_TTL_5M_MS
+        } else {
+            CACHE_TTL_1H_MS
+        };
+        let context = CachedContext {
+            at: parse_iso_ms(&record.ts).unwrap_or(0),
+            ttl_ms,
+            tokens,
+            prompt_tokens_est: record.prompt_tokens_est,
+            paused: false,
+        };
+        st.cached_contexts.insert(key, context);
     }
 
     fn check_loop(
@@ -1502,6 +1734,8 @@ impl FinOpsEngine {
             cache_hit_ratio,
             loop_action: decision.loop_check.action,
             loop_repeats: decision.loop_check.repeats as f64,
+            idle_action: decision.idle.action,
+            idle_extra_usd: round_to(decision.idle.extra_usd, 10),
             duplicate_prefix,
             prefix_tokens: prefix_tokens as f64,
             prompt_tokens_est: features.prompt_tokens as f64,
@@ -1561,6 +1795,16 @@ impl FinOpsEngine {
             t.loops_detected += 1;
             t.loops_blocked += 1;
         }
+
+        if record.outcome == RecordOutcome::Blocked {
+            if record.idle_action == Action::Block {
+                t.idle_paused += 1;
+            }
+        } else if record.idle_action == Action::Warn {
+            t.idle_warned += 1;
+            t.idle_extra_usd += record.idle_extra_usd;
+        }
+        self.track_context(st, record);
 
         let capped_tokens = (record.tokens - record.cache_read_tokens).max(0.0);
         if record.day_key == st.day.key {
@@ -1756,6 +2000,12 @@ impl FinOpsEngine {
                 warned: t.loops_warned,
                 blocked: t.loops_blocked,
             },
+            idle: Some(IdleSnapshot {
+                warned: t.idle_warned,
+                paused: t.idle_paused,
+                extra_usd: t.idle_extra_usd,
+                sessions: self.idle_sessions(&st, now),
+            }),
             budget: SnapshotBudget {
                 action: budget.action,
                 reasons: budget.reasons,
@@ -1851,6 +2101,12 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
         cache_hit_ratio: obj.get("cacheHitRatio").and_then(|v| v.as_f64()),
         loop_action,
         loop_repeats: num_or_zero(obj.get("loopRepeats")),
+        idle_action: match obj.get("idleAction").and_then(|v| v.as_str()) {
+            Some("block") => Action::Block,
+            Some("warn") => Action::Warn,
+            _ => Action::Allow,
+        },
+        idle_extra_usd: num_or_zero(obj.get("idleExtraUsd")),
         duplicate_prefix: matches!(obj.get("duplicatePrefix"), Some(Value::Bool(true))),
         prefix_tokens: num_or_zero(obj.get("prefixTokens")),
         prompt_tokens_est: num_or_zero(obj.get("promptTokensEst")),
@@ -2394,6 +2650,173 @@ mod tests {
         }
         let last = (0..5).map(|_| engine.preflight_from(&same, caller("s2", None)).action);
         assert_eq!(last.last(), Some(Action::Block));
+    }
+
+    /* ------------------------------- idle guard ------------------------------- */
+
+    const MINUTE: i64 = 60_000;
+
+    /// An engine on a movable clock, for requests whose context is about 210,000 tokens.
+    struct IdleHarness {
+        engine: FinOpsEngine,
+        clock: Arc<AtomicI64>,
+        turn: std::cell::Cell<u32>,
+    }
+
+    impl IdleHarness {
+        fn new(idle_guard: Value, dir: PathBuf) -> Self {
+            let clock = Arc::new(AtomicI64::new(FIXED));
+            let big = json!({"dailyTokens": 1e9, "monthlyTokens": 1e9, "dailyUsd": 1e6, "monthlyUsd": 1e6});
+            let config = json!({"budgets": big, "idleGuard": idle_guard});
+            IdleHarness {
+                engine: engine_for(config, Some(clock.clone()), Some(dir)),
+                clock,
+                turn: Default::default(),
+            }
+        }
+
+        fn wait(&self, minutes: i64) {
+            self.clock.fetch_add(minutes * MINUTE, Ordering::SeqCst);
+        }
+
+        fn ask_as(&self, tokens: usize, from: Caller, model: &str) -> PreflightResult {
+            self.turn.set(self.turn.get() + 1);
+            let text = format!("turn {} {}", self.turn.get(), "word".repeat(tokens));
+            let messages = json!([{"role": "user", "content": text}]);
+            self.engine
+                .preflight_from(&body(messages, json!({"model": model})), from)
+        }
+
+        fn ask(&self) -> PreflightResult {
+            self.ask_as(210_000, caller("s1", None), "claude-opus-5-5")
+        }
+
+        fn finish(&self, decision: &PreflightResult, read: u64, write_1h: u64, write_5m: u64) {
+            let usage = json!({
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": write_1h + write_5m,
+                "cache_creation": {"ephemeral_1h_input_tokens": write_1h},
+            });
+            self.engine.record(
+                decision,
+                RecordOptions {
+                    usage: Some(usage),
+                    outcome: RecordOutcome::Completed,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn usd(value: f64) -> f64 {
+        round_to(value, 6)
+    }
+
+    #[test]
+    fn idle_guard_warns_on_the_first_request_after_the_one_hour_cache_expired() {
+        let h = IdleHarness::new(json!({}), temp_dir("idle"));
+        h.finish(&h.ask(), 0, 200_000, 0);
+        h.wait(40);
+        h.finish(&h.ask(), 200_000, 0, 0); // a cache read keeps the cache alive and its lifetime at one hour
+        h.wait(60);
+        assert_eq!(h.ask().action, Action::Allow);
+
+        h.wait(1);
+        let late = h.ask();
+        assert_eq!(late.action, Action::Warn);
+        assert_eq!(late.reasons.len(), 1);
+        assert_eq!(late.reasons[0].code, "cache_expired");
+        assert_eq!(
+            late.reasons[0].message,
+            "this session was idle for 61 min and its 60-min prompt cache has expired; continuing writes about 200000 tokens again, about $1.56 extra"
+        );
+        assert_eq!(usd(late.idle.extra_usd), 1.56); // 200k tokens at $8 instead of $0.20 per 1M
+
+        h.finish(&late, 0, 0, 200_000);
+        let idle = h.engine.snapshot().idle.unwrap();
+        assert_eq!(
+            (idle.warned, idle.paused, usd(idle.extra_usd)),
+            (1, 0, 1.56)
+        );
+        assert_eq!(h.ask().action, Action::Allow);
+    }
+
+    #[test]
+    fn idle_guard_stays_quiet_for_another_agent_model_small_context_or_no_session_id() {
+        let h = IdleHarness::new(json!({}), temp_dir("idle"));
+        h.finish(&h.ask(), 0, 200_000, 0);
+        h.wait(180);
+        let opus = "claude-opus-5-5";
+        for (tokens, from, model) in [
+            (210_000, caller("s1", Some("a1")), opus),
+            (210_000, caller("s2", None), opus),
+            (210_000, Caller::default(), opus),
+            (210_000, caller("s1", None), "claude-haiku-5-5"),
+            (20_000, caller("s1", None), opus), // compacted: the old context is not sent again
+        ] {
+            assert_eq!(h.ask_as(tokens, from, model).action, Action::Allow);
+        }
+        assert_eq!(h.ask().action, Action::Warn);
+    }
+
+    #[test]
+    fn idle_guard_five_minute_cache_expires_after_five_minutes() {
+        let h = IdleHarness::new(json!({"minExtraUsd": 0.5}), temp_dir("idle"));
+        h.finish(&h.ask(), 0, 0, 200_000);
+        h.wait(6);
+        assert_eq!(usd(h.ask().idle.extra_usd), 0.96); // $5 instead of $0.20 per 1M
+    }
+
+    #[test]
+    fn idle_guard_pause_stops_one_request_and_lets_the_next_one_through() {
+        let h = IdleHarness::new(json!({"pauseOnExpired": true}), temp_dir("idle"));
+        h.finish(&h.ask(), 0, 200_000, 0);
+        for round in 1..=2 {
+            h.wait(120);
+            let paused = h.ask();
+            assert_eq!(paused.action, Action::Block);
+            h.engine.record(
+                &paused,
+                RecordOptions {
+                    outcome: RecordOutcome::Blocked,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(h.ask().action, Action::Warn);
+            h.finish(&h.ask(), 0, 200_000, 0); // the cache is back, so the next expiry asks again
+            assert_eq!(h.engine.snapshot().idle.unwrap().paused, round);
+        }
+    }
+
+    #[test]
+    fn idle_guard_lists_sessions_before_and_after_they_expire_also_after_a_restart() {
+        let dir = temp_dir("idle");
+        let first = IdleHarness::new(json!({}), dir.clone());
+        first.finish(&first.ask(), 0, 200_000, 0);
+        let h = IdleHarness::new(json!({}), dir);
+        let at = |minutes: i64| -> Vec<(i64, u64, f64)> {
+            h.clock.store(FIXED + minutes * MINUTE, Ordering::SeqCst);
+            let sessions = h.engine.snapshot().idle.unwrap().sessions;
+            sessions
+                .iter()
+                .map(|s| (s.expires_in_minutes, s.tokens, usd(s.extra_usd)))
+                .collect()
+        };
+        assert_eq!(at(49), []);
+        assert_eq!(at(50), [(10, 200_000, 1.56)]);
+        assert_eq!(at(300), [(0, 200_000, 1.56)]);
+        assert_eq!(at(25 * 60), []);
+    }
+
+    #[test]
+    fn idle_guard_can_be_disabled() {
+        let h = IdleHarness::new(json!({"enabled": false}), temp_dir("idle"));
+        h.finish(&h.ask(), 0, 200_000, 0);
+        h.wait(180);
+        assert_eq!(h.ask().action, Action::Allow);
+        assert!(h.engine.snapshot().idle.unwrap().sessions.is_empty());
     }
 
     #[test]
