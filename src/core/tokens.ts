@@ -11,15 +11,27 @@ import { createHash } from 'node:crypto';
  * is available.
  */
 export function estimateTokens(text: string): number {
-  if (text.length === 0) return 0;
-  let ascii = 0;
-  let nonAscii = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0);
-    if (cp !== undefined && cp <= 0x7f) ascii += 1;
-    else nonAscii += 1;
+  const counter = new TokenCounter();
+  counter.add(text);
+  return counter.tokens;
+}
+
+/** Same estimate for text that arrives in pieces (a stream), without keeping the text. */
+export class TokenCounter {
+  private ascii = 0;
+  private nonAscii = 0;
+
+  add(text: string): void {
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp !== undefined && cp <= 0x7f) this.ascii += 1;
+      else this.nonAscii += 1;
+    }
   }
-  return Math.ceil(ascii / 4 + nonAscii);
+
+  get tokens(): number {
+    return Math.ceil(this.ascii / 4 + this.nonAscii);
+  }
 }
 
 function normalizeForJson(value: unknown): unknown {

@@ -51,6 +51,8 @@ Auth headers pass through untouched — Ctxra never stores your key.
 npx ctxra metrics
 ```
 
+The layout looks like this (the numbers are made up):
+
 ```
 Ctxra metrics · live proxy http://127.0.0.1:8787
 
@@ -58,14 +60,17 @@ Ctxra metrics · live proxy http://127.0.0.1:8787
   Tokens        184.3k (input 61.2k · output 8.4k · cache read 114.7k · cache write 0)
   Spend (est.)  $0.93
 
-  Budget        warn — approaching a cap
-    day   2026-12-30   $0.93 / $25.00 (3.7%) · 184.3k / 2.00M tok (9.2%)
+  Budget        allow
+    day   2026-12-30   $0.93 / $25.00 (3.7%) · 69.6k / 2.00M tok (3.5%)
     month 2026-12   $12.40 / $400.00 (3.1%) · 3.10M / 40.00M tok (7.8%)
-    · warn: daily token budget at 81% (1.62M / 2.00M)
 
   Cache         reported 65.2% (read 114.7k · write 0) · estimated 41.0% from repeated prefixes
   Duplication   22.1k prefix tokens resent in 3 request(s) (12.0% of 184.3k prefix tokens)
   Loop guard    2 detected · 1 warned · 1 blocked
+
+  By session (latest first)
+    0f3c1a52-6d0e-4b8e-9d57-2b7f1f0c9a11 9 req · 150.1k tok · $0.78
+      of which 2 subagent(s): $0.21
 ```
 
 `--json` for scripts, `--prometheus` for scraping. While the proxy is not running, `ctxra metrics` reads the local ledger instead.
@@ -90,9 +95,9 @@ npx ctxra handoff validate packet.json # exit 1 when invalid
 | Knob | Default | Effect |
 | --- | --- | --- |
 | `budgets.dailyUsd` / `monthlyUsd` | 25 / 400 | `block` when the projected prompt cost pushes past the cap |
-| `budgets.dailyTokens` / `monthlyTokens` | 2M / 40M | Same, in tokens |
+| `budgets.dailyTokens` / `monthlyTokens` | 2M / 40M | Same, in tokens; cache reads are left out (they count in USD) |
 | `budgets.warnRatio` | 0.8 | `warn` threshold; the request still goes through |
-| `loopGuard.repeatThreshold` / `blockThreshold` | 3 / 5 | Identical request or tool call repeats |
+| `loopGuard.repeatThreshold` / `blockThreshold` | 3 / 5 | Repeats of an identical request, or of a tool call with the same result; steps block only when repeated in a row |
 | `loopGuard.ttlMs` | 600000 | How long a repeat stays "the same loop" |
 | `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
 
@@ -105,5 +110,5 @@ Caps reset at local midnight and on the 1st of the month. If a cap is too tight 
 | `EADDRINUSE` | Another proxy is on the port: `--port 8788` or stop it |
 | Everything blocks right after `init` | Caps are low for your workload — check `ctxra metrics` and raise `dailyUsd`/`dailyTokens` |
 | `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
-| Costs look off | Prices are estimates by default; set your real rates under `prices` |
+| Costs look off | Prices are estimates by default; set your real rates under `prices`. Ledger rows with `usageEstimated: true` had no usage from the provider |
 | `502 ctxra_upstream_error` | Upstream unreachable/timeout — check `--upstream` and `proxy.timeoutMs` |

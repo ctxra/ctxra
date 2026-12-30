@@ -13,7 +13,7 @@ use crate::util::{
     ser_js_opt_f64,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as IoWrite;
@@ -83,6 +83,8 @@ pub struct NormalizedUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// The part of `cache_creation_tokens` written with the 1-hour TTL, which costs more.
+    pub cache_creation_1h_tokens: u64,
     /// true when the provider reported explicit prompt-cache fields.
     pub cache_reported: bool,
 }
@@ -94,6 +96,7 @@ impl NormalizedUsage {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             cache_reported: false,
         }
     }
@@ -145,6 +148,7 @@ pub fn normalize_usage(raw: Option<&Value>) -> NormalizedUsage {
     );
     let cache_creation = count_of(
         non_null(obj.get("cache_creation_input_tokens"))
+            .or_else(|| non_null(details.and_then(|d| d.get("cache_write_tokens"))))
             .or_else(|| non_null(obj.get("cache_write_tokens"))),
     );
     let cache_reported = obj.contains_key("cache_read_input_tokens")
@@ -153,10 +157,12 @@ pub fn normalize_usage(raw: Option<&Value>) -> NormalizedUsage {
             d.as_object()
                 .map_or(false, |o| o.contains_key("cached_tokens"))
         });
-    // OpenAI prompt tokens include cached tokens; Anthropic input_tokens exclude them.
+    // OpenAI prompt tokens include cache reads and writes; Anthropic input_tokens exclude them.
     let includes_cached = obj.contains_key("prompt_tokens") || details.is_some();
     let input_tokens = if includes_cached {
-        raw_input.saturating_sub(cache_read)
+        raw_input
+            .saturating_sub(cache_read)
+            .saturating_sub(count_of(details.and_then(|d| d.get("cache_write_tokens"))))
     } else {
         raw_input
     };
@@ -166,9 +172,17 @@ pub fn normalize_usage(raw: Option<&Value>) -> NormalizedUsage {
         output_tokens: output,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
+        cache_creation_1h_tokens: count_of(
+            obj.get("cache_creation")
+                .and_then(|c| c.get("ephemeral_1h_input_tokens")),
+        )
+        .min(cache_creation),
         cache_reported,
     }
 }
+
+/// Anthropic bills 1-hour cache writes at twice the input rate; `cache_write_per_m_tok` is the 5-minute rate.
+const CACHE_WRITE_1H_INPUT_MULTIPLIER: f64 = 2.0;
 
 pub fn compute_cost_usd(
     price: &ModelPrice,
@@ -177,21 +191,42 @@ pub fn compute_cost_usd(
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
 ) -> f64 {
-    (input_tokens as f64 * price.input_per_m_tok
-        + output_tokens as f64 * price.output_per_m_tok
-        + cache_read_tokens as f64 * price.cache_read_per_m_tok
-        + cache_creation_tokens as f64 * price.cache_write_per_m_tok)
-        / 1_000_000.0
+    compute_cost_usd_for(
+        price,
+        &NormalizedUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            ..NormalizedUsage::zero()
+        },
+    )
 }
 
 pub fn compute_cost_usd_for(price: &ModelPrice, usage: &NormalizedUsage) -> f64 {
-    compute_cost_usd(
-        price,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_read_tokens,
-        usage.cache_creation_tokens,
-    )
+    let prompt_tokens =
+        (usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens) as f64;
+    let (input, output, cache_read, cache_write) = match &price.long_context {
+        Some(long) if prompt_tokens > long.over_prompt_tokens => (
+            long.input_per_m_tok,
+            long.output_per_m_tok,
+            long.cache_read_per_m_tok,
+            long.cache_write_per_m_tok,
+        ),
+        _ => (
+            price.input_per_m_tok,
+            price.output_per_m_tok,
+            price.cache_read_per_m_tok,
+            price.cache_write_per_m_tok,
+        ),
+    };
+    let written_1h = usage.cache_creation_1h_tokens;
+    (usage.input_tokens as f64 * input
+        + usage.output_tokens as f64 * output
+        + usage.cache_read_tokens as f64 * cache_read
+        + (usage.cache_creation_tokens - written_1h) as f64 * cache_write
+        + written_1h as f64 * input * CACHE_WRITE_1H_INPUT_MULTIPLIER)
+        / 1_000_000.0
 }
 
 /* -------------------------------------------------------------------------- */
@@ -342,6 +377,94 @@ fn extract_messages(body: &serde_json::Map<String, Value>) -> Vec<NormalizedMess
     }
 }
 
+/// Tool calls and their results that belong together: one step of an agent.
+#[derive(Default, PartialEq)]
+struct ToolStep {
+    calls: Vec<Value>,
+    results: Vec<String>,
+}
+
+impl ToolStep {
+    fn call(steps: &mut Vec<ToolStep>, current: &mut ToolStep, name: &str, input: Option<&Value>) {
+        if !current.results.is_empty() {
+            steps.push(std::mem::take(current));
+        }
+        current
+            .calls
+            .push(json!([name, input.cloned().unwrap_or(Value::Null)]));
+    }
+
+    fn key(&self) -> String {
+        canonical_json(&json!({ "calls": self.calls, "results": self.results }))
+    }
+}
+
+/// The tool steps at the end of the conversation, oldest first. Empty unless the
+/// request ends with a tool result; a plain user message starts over. Ids are left
+/// out, so the same call with the same result is the same step.
+fn trailing_tool_steps(body: &serde_json::Map<String, Value>) -> Vec<ToolStep> {
+    let items = match (body.get("messages"), body.get("input")) {
+        (Some(Value::Array(items)), _) | (_, Some(Value::Array(items))) => items,
+        _ => return Vec::new(),
+    };
+    let text = |v: Option<&Value>| v.and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut steps: Vec<ToolStep> = Vec::new();
+    let mut current = ToolStep::default();
+
+    for item in items.iter().filter_map(|item| item.as_object()) {
+        let role = text(item.get("role"));
+        let kind = text(item.get("type"));
+        if role == "tool" || kind.ends_with("_call_output") {
+            let result = non_null(item.get("content")).or_else(|| item.get("output"));
+            current.results.push(extract_content_text(result));
+            continue;
+        }
+        if kind.ends_with("_call") {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&kind);
+            let input = ["arguments", "input", "action"]
+                .iter()
+                .find_map(|key| non_null(item.get(*key)));
+            ToolStep::call(&mut steps, &mut current, name, input);
+            continue;
+        }
+        let blocks: Vec<&serde_json::Map<String, Value>> = match item.get("content") {
+            Some(Value::Array(blocks)) => blocks.iter().filter_map(|b| b.as_object()).collect(),
+            _ => Vec::new(),
+        };
+        let mut has_result = false;
+        for block in &blocks {
+            if text(block.get("type")) == "tool_result" {
+                has_result = true;
+                current
+                    .results
+                    .push(extract_content_text(block.get("content")));
+            }
+        }
+        if role == "user" && !has_result {
+            steps.clear();
+            current = ToolStep::default();
+            continue;
+        }
+        for block in &blocks {
+            if text(block.get("type")) == "tool_use" {
+                let name = text(block.get("name"));
+                ToolStep::call(&mut steps, &mut current, &name, block.get("input"));
+            }
+        }
+        if let Some(Value::Array(calls)) = item.get("tool_calls") {
+            for function in calls.iter().filter_map(|call| call.get("function")) {
+                let name = text(function.get("name"));
+                ToolStep::call(&mut steps, &mut current, &name, function.get("arguments"));
+            }
+        }
+    }
+    if current.results.is_empty() {
+        return Vec::new();
+    }
+    steps.push(current);
+    steps
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestFeatures {
@@ -349,8 +472,10 @@ pub struct RequestFeatures {
     pub stream: bool,
     /// sha256 of the canonical request body — identical requests share this hash.
     pub request_hash: String,
-    /// sha256 of the last message (the tool call / step being repeated), or null for tiny messages.
+    /// sha256 of the last tool call plus its result, else of the last message; null for tiny messages.
     pub step_hash: Option<String>,
+    /// How many times in a row the conversation ends with that same tool call and result (0: no tool result).
+    pub step_run: u64,
     /// sha256 of the reusable prefix: model + system + tools + every message except the last one.
     pub prefix_hash: String,
     /// Estimated tokens of the system prompt plus tool schemas.
@@ -424,7 +549,20 @@ pub fn extract_request_features(body: &Value, config: &CtxraConfig) -> RequestFe
     let prompt_tokens = system_tokens + message_tokens;
 
     let mut step_hash: Option<String> = None;
-    if last_index >= 0 {
+    let mut step_run: u64 = 0;
+    let tool_steps = trailing_tool_steps(record);
+    if let Some(last_step) = tool_steps.last() {
+        step_hash = Some(sha256_hex(&format!(
+            "step:{}:tool:{}",
+            model,
+            last_step.key()
+        )));
+        step_run = tool_steps
+            .iter()
+            .rev()
+            .take_while(|step| *step == last_step)
+            .count() as u64;
+    } else if last_index >= 0 {
         if let Some(last_message) = messages.get(last_index as usize) {
             let normalized_step = normalize_step_text(&last_message.text);
             if normalized_step.encode_utf16().count() >= config.loop_guard.min_step_chars as usize {
@@ -470,17 +608,16 @@ pub fn extract_request_features(body: &Value, config: &CtxraConfig) -> RequestFe
     };
 
     let resolved = resolve_price(config, &model);
-    let estimated_input_cost_usd =
-        (prompt_tokens as f64 * resolved.price.input_per_m_tok) / 1_000_000.0;
-    let estimated_max_cost_usd = max_output_tokens.map(|max_out| {
-        estimated_input_cost_usd + (max_out as f64 * resolved.price.output_per_m_tok) / 1_000_000.0
-    });
+    let estimated_input_cost_usd = compute_cost_usd(&resolved.price, prompt_tokens, 0, 0, 0);
+    let estimated_max_cost_usd = max_output_tokens
+        .map(|max_out| compute_cost_usd(&resolved.price, prompt_tokens, max_out, 0, 0));
 
     RequestFeatures {
         model,
         stream: matches!(record.get("stream"), Some(Value::Bool(true))),
         request_hash,
         step_hash,
+        step_run,
         prefix_hash,
         system_tokens,
         message_tokens,
@@ -561,9 +698,30 @@ pub struct BudgetCheck {
     pub ratios: BudgetRatios,
 }
 
+/// Who sent a request, from the ids agents put in their request headers. Never derived from the prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Caller {
+    pub session_id: Option<String>,
+    /// Subagent id; `None` for the session's main agent.
+    pub agent_id: Option<String>,
+}
+
+/// An id as agents send it (a UUID or a short name). Anything else is dropped, so free text cannot reach the ledger.
+pub fn clean_id(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|id| (1..=128).contains(&id.len()))
+        .filter(|id| {
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:@-".contains(&b))
+        })
+        .map(str::to_string)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreflightResult {
+    pub caller: Caller,
     pub action: Action,
     pub reasons: Vec<DecisionReason>,
     pub features: RequestFeatures,
@@ -577,8 +735,12 @@ pub struct PreflightResult {
 pub struct RecordOptions {
     /// Raw provider usage object (normalized internally) for completed requests.
     pub usage: Option<Value>,
-    /// Already-normalized usage (e.g. merged from an SSE stream); wins over `usage`.
+    /// Already-normalized usage (e.g. merged from an SSE stream); wins over `usage`, and is charged on errors too.
     pub normalized_usage: Option<NormalizedUsage>,
+    /// Output size estimated from the response; used when the provider reported no usage.
+    pub output_tokens_est: u64,
+    /// true when `normalized_usage` contains an estimate.
+    pub usage_estimated: bool,
     pub outcome: RecordOutcome,
     pub http_status: Option<u16>,
     pub now: Option<i64>,
@@ -591,6 +753,10 @@ pub struct UsageRecord {
     pub day_key: String,
     pub month_key: String,
     pub model: String,
+    /// `None` when the client sent no session id.
+    pub session_id: Option<String>,
+    /// `None` for the session's main agent.
+    pub agent_id: Option<String>,
     pub outcome: RecordOutcome,
     pub action: Action,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -605,7 +771,12 @@ pub struct UsageRecord {
     pub cache_read_tokens: f64,
     #[serde(serialize_with = "ser_js_f64")]
     pub cache_creation_tokens: f64,
+    /// The part of `cache_creation_tokens` written with the 1-hour TTL.
+    #[serde(rename = "cacheCreation1hTokens", serialize_with = "ser_js_f64")]
+    pub cache_creation_1h_tokens: f64,
     pub cache_reported: bool,
+    /// true when the provider did not report (all of) the usage and Ctxra estimated it.
+    pub usage_estimated: bool,
     #[serde(serialize_with = "ser_js_f64")]
     pub cost_usd: f64,
     #[serde(serialize_with = "ser_js_opt_f64")]
@@ -622,7 +793,7 @@ pub struct UsageRecord {
     pub prefix_hash: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUsage {
     pub requests: u64,
@@ -631,6 +802,29 @@ pub struct ModelUsage {
     #[serde(serialize_with = "ser_js_f64")]
     pub cost_usd: f64,
 }
+
+impl ModelUsage {
+    fn add(&mut self, record: &UsageRecord) {
+        self.requests += 1;
+        self.tokens += record.tokens;
+        self.cost_usd += record.cost_usd;
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsage {
+    #[serde(flatten)]
+    pub total: ModelUsage,
+    pub first_at: String,
+    pub last_at: String,
+    /// The same totals split by subagent id; `main` is the session's own agent.
+    pub agents: BTreeMap<String, ModelUsage>,
+}
+
+/// Session key for requests that carried no session id.
+pub const NO_SESSION: &str = "unattributed";
+pub const MAIN_AGENT: &str = "main";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -728,6 +922,9 @@ pub struct FinOpsSnapshot {
     pub loops: LoopsSnapshot,
     pub budget: SnapshotBudget,
     pub by_model: BTreeMap<String, ModelUsage>,
+    /// Adds up to the overall totals. Absent from older proxies.
+    #[serde(default)]
+    pub by_session: BTreeMap<String, SessionUsage>,
     pub pricing: PricingSnapshot,
 }
 
@@ -738,6 +935,7 @@ pub struct FinOpsSnapshot {
 #[derive(Clone)]
 struct LoopEntry {
     at: i64,
+    caller: Caller,
     request_hash: String,
     step_hash: Option<String>,
 }
@@ -815,6 +1013,7 @@ struct EngineState {
     month: Bucket,
     totals: Totals,
     by_model: BTreeMap<String, ModelUsage>,
+    by_session: BTreeMap<String, SessionUsage>,
     loop_window: VecDeque<LoopEntry>,
     seen_prefixes: PrefixMap,
 }
@@ -912,6 +1111,7 @@ impl FinOpsEngine {
             },
             totals: Totals::default(),
             by_model: BTreeMap::new(),
+            by_session: BTreeMap::new(),
             loop_window: VecDeque::new(),
             seen_prefixes: PrefixMap::default(),
         };
@@ -935,12 +1135,17 @@ impl FinOpsEngine {
     /// projects usage against the budget caps, and returns allow / warn / block
     /// with human-readable reasons.
     pub fn preflight(&self, body: &Value) -> PreflightResult {
+        self.preflight_from(body, Caller::default())
+    }
+
+    /// `preflight` for a request whose sender is known.
+    pub fn preflight_from(&self, body: &Value, caller: Caller) -> PreflightResult {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap();
         self.roll_periods(&mut st, now);
 
         let features = extract_request_features(body, &self.config);
-        let loop_check = self.check_loop(&mut st, &features, now);
+        let loop_check = self.check_loop(&mut st, &features, &caller, now);
         let budget = self.evaluate_budget(
             &st,
             Some(Projection {
@@ -986,6 +1191,7 @@ impl FinOpsEngine {
         };
 
         PreflightResult {
+            caller,
             action,
             reasons,
             features,
@@ -995,7 +1201,13 @@ impl FinOpsEngine {
         }
     }
 
-    fn check_loop(&self, st: &mut EngineState, features: &RequestFeatures, now: i64) -> LoopCheck {
+    fn check_loop(
+        &self,
+        st: &mut EngineState,
+        features: &RequestFeatures,
+        caller: &Caller,
+        now: i64,
+    ) -> LoopCheck {
         let cfg = &self.config.loop_guard;
         let base = LoopCheck {
             action: Action::Allow,
@@ -1023,6 +1235,10 @@ impl FinOpsEngine {
         let mut request_matches: u64 = 0;
         let mut step_matches: u64 = 0;
         for entry in &st.loop_window {
+            // Parallel sessions and subagents often start with the same request; only one agent repeating itself is a loop.
+            if entry.caller != *caller {
+                continue;
+            }
             if entry.request_hash == features.request_hash {
                 request_matches += 1;
             }
@@ -1036,11 +1252,12 @@ impl FinOpsEngine {
         let step_repeats = if features.step_hash.is_none() {
             0
         } else {
-            step_matches + 1
+            (step_matches + 1).max(features.step_run)
         };
 
         st.loop_window.push_back(LoopEntry {
             at: now,
+            caller: caller.clone(),
             request_hash: features.request_hash.clone(),
             step_hash: features.step_hash.clone(),
         });
@@ -1062,7 +1279,9 @@ impl FinOpsEngine {
             repeats = request_repeats.max(step_repeats);
         }
 
-        let action = if repeats >= cfg.block_threshold {
+        // A step seen again after other work is normal (re-running the tests), so it only warns.
+        // Blocking needs the same request, or the same tool call and result several times in a row.
+        let action = if request_repeats.max(features.step_run) >= cfg.block_threshold {
             Action::Block
         } else if repeats >= cfg.repeat_threshold {
             Action::Warn
@@ -1218,13 +1437,24 @@ impl FinOpsEngine {
 
         let features = &decision.features;
         let price = resolve_price(&self.config, &features.model).price;
-        let usage = if options.outcome == RecordOutcome::Completed {
-            options
-                .normalized_usage
-                .clone()
-                .unwrap_or_else(|| normalize_usage(options.usage.as_ref()))
-        } else {
-            NormalizedUsage::zero()
+        let mut usage_estimated = false;
+        let usage = match (&options.normalized_usage, options.outcome) {
+            (_, RecordOutcome::Blocked) | (None, RecordOutcome::Error) => NormalizedUsage::zero(),
+            (Some(usage), _) => {
+                usage_estimated = options.usage_estimated;
+                usage.clone()
+            }
+            (None, RecordOutcome::Completed) => match &options.usage {
+                Some(usage) if usage.is_object() => normalize_usage(Some(usage)),
+                _ => {
+                    usage_estimated = true;
+                    NormalizedUsage {
+                        input_tokens: features.prompt_tokens,
+                        output_tokens: options.output_tokens_est,
+                        ..NormalizedUsage::zero()
+                    }
+                }
+            },
         };
 
         let cost_usd = compute_cost_usd_for(&price, &usage);
@@ -1255,6 +1485,8 @@ impl FinOpsEngine {
             day_key: day_key_of(now),
             month_key: month_key_of(now),
             model: features.model.clone(),
+            session_id: decision.caller.session_id.clone(),
+            agent_id: decision.caller.agent_id.clone(),
             outcome: options.outcome,
             action: decision.action,
             http_status: options.http_status,
@@ -1263,7 +1495,9 @@ impl FinOpsEngine {
             output_tokens: usage.output_tokens as f64,
             cache_read_tokens: usage.cache_read_tokens as f64,
             cache_creation_tokens: usage.cache_creation_tokens as f64,
+            cache_creation_1h_tokens: usage.cache_creation_1h_tokens as f64,
             cache_reported: usage.cache_reported,
+            usage_estimated,
             cost_usd: round_to(cost_usd, 10),
             cache_hit_ratio,
             loop_action: decision.loop_check.action,
@@ -1328,28 +1562,38 @@ impl FinOpsEngine {
             t.loops_blocked += 1;
         }
 
+        let capped_tokens = (record.tokens - record.cache_read_tokens).max(0.0);
         if record.day_key == st.day.key {
-            st.day.tokens += record.tokens;
+            st.day.tokens += capped_tokens;
             st.day.cost_usd += record.cost_usd;
             st.day.requests += 1;
         }
         if record.month_key == st.month.key {
-            st.month.tokens += record.tokens;
+            st.month.tokens += capped_tokens;
             st.month.cost_usd += record.cost_usd;
             st.month.requests += 1;
         }
 
-        let model = st
-            .by_model
+        st.by_model
             .entry(record.model.clone())
-            .or_insert(ModelUsage {
-                requests: 0,
-                tokens: 0.0,
-                cost_usd: 0.0,
+            .or_default()
+            .add(record);
+
+        let key = |id: &Option<String>, none: &str| id.as_deref().unwrap_or(none).to_string();
+        let session = st
+            .by_session
+            .entry(key(&record.session_id, NO_SESSION))
+            .or_insert_with(|| SessionUsage {
+                first_at: record.ts.clone(),
+                ..Default::default()
             });
-        model.requests += 1;
-        model.tokens += record.tokens;
-        model.cost_usd += record.cost_usd;
+        session.total.add(record);
+        session.last_at = record.ts.clone();
+        session
+            .agents
+            .entry(key(&record.agent_id, MAIN_AGENT))
+            .or_default()
+            .add(record);
     }
 
     fn append_ledger(&self, record: &UsageRecord) {
@@ -1520,6 +1764,7 @@ impl FinOpsEngine {
                 ratios: budget.ratios,
             },
             by_model,
+            by_session: st.by_session.clone(),
             pricing: PricingSnapshot {
                 note: PRICING_NOTE.to_string(),
                 models: self.config.prices.keys().cloned().collect(),
@@ -1589,6 +1834,8 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
         day_key,
         month_key,
         model,
+        session_id: clean_id(obj.get("sessionId").and_then(|v| v.as_str())),
+        agent_id: clean_id(obj.get("agentId").and_then(|v| v.as_str())),
         outcome,
         action,
         http_status,
@@ -1597,7 +1844,9 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
         output_tokens: num_or_zero(obj.get("outputTokens")),
         cache_read_tokens: num_or_zero(obj.get("cacheReadTokens")),
         cache_creation_tokens: num_or_zero(obj.get("cacheCreationTokens")),
+        cache_creation_1h_tokens: num_or_zero(obj.get("cacheCreation1hTokens")),
         cache_reported: matches!(obj.get("cacheReported"), Some(Value::Bool(true))),
+        usage_estimated: matches!(obj.get("usageEstimated"), Some(Value::Bool(true))),
         cost_usd: num_or_zero(obj.get("costUsd")),
         cache_hit_ratio: obj.get("cacheHitRatio").and_then(|v| v.as_f64()),
         loop_action,
@@ -1622,12 +1871,17 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
 mod tests {
     use super::*;
     use crate::config::{default_config, merge_config};
-    use serde_json::json;
     use std::sync::atomic::{AtomicI64, Ordering};
 
     const FIXED: i64 = 1_798_590_600_000; // 2026-12-30T00:30:00.000Z
 
     fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tag = format!(
+            "{}-{}",
+            tag,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let dir = std::env::temp_dir().join(format!(
             "ctxra-finops-{}-{}-{}",
             tag,
@@ -1700,6 +1954,7 @@ mod tests {
                 output_tokens: 200,
                 cache_read_tokens: 8000,
                 cache_creation_tokens: 500,
+                cache_creation_1h_tokens: 0,
                 cache_reported: true,
             }
         );
@@ -1742,6 +1997,7 @@ mod tests {
             output_per_m_tok: 15.0,
             cache_read_per_m_tok: 0.3,
             cache_write_per_m_tok: 3.75,
+            long_context: None,
         };
         let cost = compute_cost_usd(&price, 1_000_000, 1_000_000, 1_000_000, 1_000_000);
         assert_eq!((cost * 1e6).round() / 1e6, 22.05);
@@ -1885,6 +2141,259 @@ mod tests {
         assert_eq!(result.loop_check.step_repeats, 3);
         assert_eq!(result.loop_check.kind.as_deref(), Some("step"));
         assert_eq!(result.action, Action::Warn);
+    }
+
+    /// One agent step in Anthropic shape: a tool call and its result, with fresh ids.
+    fn tool_step(n: usize, input: Value, result: &str) -> Vec<Value> {
+        let id = format!("t{}", n);
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Edit", "input": input}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result}]}),
+        ]
+    }
+
+    /// Sends the growing conversation after every step and returns what the guard decided each time.
+    fn run_steps(steps: Vec<Vec<Value>>) -> Vec<Action> {
+        let engine = engine_for(json!({}), None, None);
+        let mut messages = vec![json!({"role": "user", "content": "fix every file"})];
+        steps
+            .into_iter()
+            .map(|step| {
+                messages.extend(step);
+                engine.preflight(&body(json!(messages), json!({}))).action
+            })
+            .collect()
+    }
+
+    const SAME_RESULT: &str = "The file has been updated successfully.";
+
+    #[test]
+    fn loop_guard_different_calls_with_the_same_result_are_not_a_loop() {
+        let steps =
+            (0..8).map(|i| tool_step(i, json!({"file": format!("f{}.ts", i)}), SAME_RESULT));
+        assert_eq!(run_steps(steps.collect()), vec![Action::Allow; 8]);
+    }
+
+    #[test]
+    fn loop_guard_same_call_and_result_in_a_row_is_blocked() {
+        let steps = (0..5).map(|i| tool_step(i, json!({"file": "a.ts"}), SAME_RESULT));
+        use Action::{Allow, Block, Warn};
+        assert_eq!(
+            run_steps(steps.collect()),
+            vec![Allow, Allow, Warn, Warn, Block]
+        );
+    }
+
+    #[test]
+    fn loop_guard_repeating_a_call_between_other_work_only_warns() {
+        let steps = (0..12).map(|i| match i % 2 {
+            0 => tool_step(i, json!({"file": format!("f{}.ts", i)}), SAME_RESULT),
+            _ => tool_step(i, json!({"run": "npm test"}), "3 failed, 82 passed"),
+        });
+        let actions = run_steps(steps.collect());
+        assert!(actions.contains(&Action::Warn));
+        assert!(!actions.contains(&Action::Block));
+    }
+
+    #[test]
+    fn step_run_counts_openai_chat_and_responses_shapes() {
+        let config = default_config();
+        let user = json!({"role": "user", "content": "go"});
+        let chat: Vec<Value> = (1..=3)
+            .flat_map(|n| {
+                let id = format!("c{}", n);
+                [
+                    json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": "ls", "arguments": "{}"}}]}),
+                    json!({"role": "tool", "tool_call_id": id, "content": "a.ts"}),
+                ]
+            })
+            .collect();
+        let responses: Vec<Value> = (1..=3)
+            .flat_map(|n| {
+                let id = format!("c{}", n);
+                [
+                    json!({"type": "function_call", "call_id": id, "name": "ls", "arguments": "{}"}),
+                    json!({"type": "function_call_output", "call_id": id, "output": "a.ts"}),
+                ]
+            })
+            .collect();
+        let run = |key: &str, items: Vec<Value>| {
+            let mut request = json!({"model": "gpt-5"});
+            request[key] = json!(items);
+            extract_request_features(&request, &config).step_run
+        };
+        let one = std::slice::from_ref(&user);
+        assert_eq!(run("messages", [one, &chat[..]].concat()), 3);
+        assert_eq!(run("input", [one, &responses[..]].concat()), 3);
+        // a new user message starts over
+        assert_eq!(run("messages", [&chat[..], one].concat()), 0);
+        assert_eq!(run("messages", [&chat[..], one, &chat[..2]].concat()), 1);
+    }
+
+    #[test]
+    fn token_caps_count_cache_reads_in_usd_only() {
+        let engine = engine_for(json!({}), None, None);
+        let decision = engine.preflight(&body(
+            json!([{"role": "user", "content": "hello there"}]),
+            json!({}),
+        ));
+        let record = engine.record(
+            &decision,
+            RecordOptions {
+                usage: Some(json!({"input_tokens": 200, "output_tokens": 600, "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 50})),
+                outcome: RecordOutcome::Completed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(record.tokens, 100_850.0);
+        assert_eq!(engine.snapshot().budget.usage.day_tokens, 850.0);
+        assert!(record.cost_usd > 0.03);
+    }
+
+    #[test]
+    fn missing_usage_is_estimated_and_marked() {
+        let engine = engine_for(json!({}), None, None);
+        let decision = engine.preflight(&body(
+            json!([{"role": "user", "content": "hello there"}]),
+            json!({}),
+        ));
+        let record = engine.record(
+            &decision,
+            RecordOptions {
+                output_tokens_est: 40,
+                outcome: RecordOutcome::Completed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(record.input_tokens as u64, decision.features.prompt_tokens);
+        assert_eq!(record.output_tokens as u64, 40);
+        assert!(record.usage_estimated);
+        let reported = engine.record(
+            &decision,
+            RecordOptions {
+                usage: Some(json!({"input_tokens": 5, "output_tokens": 1})),
+                outcome: RecordOutcome::Completed,
+                ..Default::default()
+            },
+        );
+        assert!(!reported.usage_estimated);
+    }
+
+    #[test]
+    fn normalize_usage_openai_cache_writes_are_part_of_the_prompt() {
+        let usage = normalize_usage(Some(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 300},
+        })));
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens
+            ),
+            (100, 600, 300)
+        );
+    }
+
+    #[test]
+    fn one_hour_cache_writes_cost_twice_the_input_rate() {
+        // Numbers from a real Claude Code session; 1.9141298 is the cost Claude Code itself reported.
+        let usage = normalize_usage(Some(&json!({
+            "input_tokens": 631,
+            "output_tokens": 18602,
+            "cache_read_input_tokens": 4_158_829,
+            "cache_creation_input_tokens": 88_475,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 88_475},
+        })));
+        let price = resolve_price(&default_config(), "claude-opus-5-5").price;
+        assert_eq!(round_to(compute_cost_usd_for(&price, &usage), 7), 1.9141298);
+    }
+
+    #[test]
+    fn long_context_rates_apply_to_the_whole_request_above_the_threshold() {
+        let price = resolve_price(&default_config(), "claude-haiku-5-5").price;
+        let cost =
+            |cache_read| (compute_cost_usd(&price, 0, 1000, cache_read, 0) * 1e8).round() / 1e8;
+        assert_eq!(cost(100_000), 0.0015);
+        assert_eq!(cost(100_001), 0.00750005);
+    }
+
+    fn caller(session: &str, agent: Option<&str>) -> Caller {
+        Caller {
+            session_id: Some(session.to_string()),
+            agent_id: agent.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn sessions_and_subagents_add_up_to_the_totals_and_survive_a_reload() {
+        let dir = temp_dir("sessions");
+        let engine = engine_for(json!({}), None, Some(dir.clone()));
+        let callers = [
+            caller("s1", None),
+            caller("s1", Some("a1")),
+            caller("s1", Some("a1")),
+            caller("s2", None),
+            Caller::default(),
+        ];
+        for (i, from) in callers.into_iter().enumerate() {
+            let request = body(
+                json!([{"role": "user", "content": format!("secret prompt {}", i)}]),
+                json!({}),
+            );
+            engine.record(
+                &engine.preflight_from(&request, from),
+                RecordOptions {
+                    usage: Some(json!({"input_tokens": 100 * (i + 1), "output_tokens": 10})),
+                    outcome: RecordOutcome::Completed,
+                    ..Default::default()
+                },
+            );
+        }
+        let ledger = std::fs::read_to_string(dir.join(".ctxra/usage.jsonl")).unwrap();
+        assert!(!ledger.contains("secret prompt"));
+
+        for snap in [
+            engine.snapshot(),
+            engine_for(json!({}), None, Some(dir)).snapshot(),
+        ] {
+            let s1 = &snap.by_session["s1"];
+            assert_eq!((s1.total.requests, s1.total.tokens), (3, 630.0));
+            assert_eq!(s1.agents["main"].tokens, 110.0);
+            assert_eq!(s1.agents["a1"].requests, 2);
+            assert_eq!(snap.by_session["unattributed"].total.requests, 1);
+            let tokens: f64 = snap.by_session.values().map(|s| s.total.tokens).sum();
+            let cost: f64 = snap.by_session.values().map(|s| s.total.cost_usd).sum();
+            assert_eq!(tokens, snap.tokens.total);
+            assert!((cost - snap.cost_usd).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn clean_id_drops_anything_that_is_not_an_id() {
+        assert_eq!(
+            clean_id(Some("researcher@team-1")).as_deref(),
+            Some("researcher@team-1")
+        );
+        for bad in ["", "has spaces in it", "줄", "a\nb", &"x".repeat(129)] {
+            assert_eq!(clean_id(Some(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn loop_guard_counts_each_agent_on_its_own() {
+        let engine = engine_for(json!({}), None, None);
+        let same = body(
+            json!([{"role": "user", "content": "the same opening request"}]),
+            json!({}),
+        );
+        for i in 0..6 {
+            let from = caller("s1", Some(&format!("a{}", i)));
+            assert_eq!(engine.preflight_from(&same, from).action, Action::Allow);
+        }
+        let last = (0..5).map(|_| engine.preflight_from(&same, caller("s2", None)).action);
+        assert_eq!(last.last(), Some(Action::Block));
     }
 
     #[test]

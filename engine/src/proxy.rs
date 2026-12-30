@@ -3,10 +3,10 @@
 
 use crate::config::{CtxraConfig, CTXRA_VERSION};
 use crate::finops::{
-    Action, DecisionReason, FinOpsEngine, FinOpsEngineOptions, FinOpsSnapshot, NormalizedUsage,
-    PreflightResult, RecordOptions, RecordOutcome,
+    clean_id, normalize_usage, Action, Caller, DecisionReason, FinOpsEngine, FinOpsEngineOptions,
+    FinOpsSnapshot, NormalizedUsage, PreflightResult, RecordOptions, RecordOutcome,
 };
-use crate::tokens::{js_f64_string, short_hash};
+use crate::tokens::{canonical_json, estimate_tokens, js_f64_string, short_hash, TokenCounter};
 use crate::util::{iso_string, now_ms};
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
@@ -39,7 +39,8 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESPONSE_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SSE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+/// One stream event larger than this is passed through but not read.
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /* -------------------------------------------------------------------------- */
 /*                                   logging                                  */
@@ -298,68 +299,162 @@ fn uptime_seconds(state: &ProxyState) -> f64 {
 /*                              SSE usage capture                             */
 /* -------------------------------------------------------------------------- */
 
-fn consume_sse_payload(payload: &Value, merged: &mut Map<String, Value>, found: &mut bool) {
-    let obj = match payload.as_object() {
-        Some(o) => o,
-        None => return,
-    };
-    let mut candidates: Vec<Option<&Value>> = Vec::new();
-    candidates.push(obj.get("usage"));
-    if let Some(Value::Object(message)) = obj.get("message") {
-        candidates.push(message.get("usage"));
+const USAGE_KEYS: [&str; 9] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_creation",
+    "prompt_tokens",
+    "completion_tokens",
+    "prompt_tokens_details",
+    "input_tokens_details",
+];
+
+/// Reads usage out of an SSE stream line by line, so streams of any length are
+/// metered. Understands Anthropic `message_start` / `message_delta`, OpenAI chat
+/// final chunks, and OpenAI Responses `response.completed` events, and counts the
+/// streamed text for when the provider's final numbers never arrive.
+#[derive(Default)]
+pub struct SseUsageMeter {
+    merged: Map<String, Value>,
+    output: TokenCounter,
+    line: Vec<u8>,
+    skipping: bool,
+    found: bool,
+    /// The provider sent its last event, so nothing is missing even if the client hangs up now.
+    ended: bool,
+}
+
+impl SseUsageMeter {
+    pub fn push(&mut self, chunk: &[u8]) {
+        let mut rest = chunk;
+        while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+            if !self.skipping {
+                self.line.extend_from_slice(&rest[..end]);
+                self.consume_line();
+            }
+            self.line.clear();
+            self.skipping = false;
+            rest = &rest[end + 1..];
+        }
+        if !self.skipping {
+            self.line.extend_from_slice(rest);
+        }
+        if self.line.len() > MAX_SSE_LINE_BYTES {
+            self.line = Vec::new();
+            self.skipping = true;
+        }
     }
-    if let Some(Value::Object(response)) = obj.get("response") {
-        candidates.push(response.get("usage"));
+
+    fn flush(&mut self) {
+        self.consume_line();
+        self.line.clear();
     }
-    for candidate in candidates.into_iter().flatten() {
-        let cand = match candidate.as_object() {
-            Some(c) => c,
-            None => continue,
+
+    pub fn ended(&mut self) -> bool {
+        self.flush();
+        self.ended
+    }
+
+    /// Usage the provider reported so far.
+    pub fn reported(&mut self) -> Option<NormalizedUsage> {
+        self.flush();
+        self.found
+            .then(|| normalize_usage(Some(&Value::Object(self.merged.clone()))))
+    }
+
+    /// What to charge: the reported numbers, completed with estimates where the
+    /// stream left gaps. The flag tells whether anything was estimated.
+    pub fn settle(&mut self, prompt_tokens: u64, interrupted: bool) -> (NormalizedUsage, bool) {
+        let reported = self.reported();
+        let output_tokens = self.output.tokens();
+        match reported {
+            None => (
+                NormalizedUsage {
+                    input_tokens: prompt_tokens,
+                    output_tokens,
+                    ..NormalizedUsage::zero()
+                },
+                true,
+            ),
+            // The final output count comes last, so a cut stream only has the placeholder from its start.
+            Some(usage) if interrupted && output_tokens > usage.output_tokens => (
+                NormalizedUsage {
+                    output_tokens,
+                    ..usage
+                },
+                true,
+            ),
+            Some(usage) => (usage, false),
+        }
+    }
+
+    fn consume_line(&mut self) {
+        let line = String::from_utf8_lossy(&self.line);
+        let data = match line.trim().strip_prefix("data:") {
+            Some(rest) => rest.trim(),
+            None => return,
         };
-        *found = true;
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-            "prompt_tokens",
-            "completion_tokens",
-            "prompt_tokens_details",
-            "input_tokens_details",
+        if data == "[DONE]" {
+            self.ended = true;
+        }
+        let payload = match serde_json::from_str::<Value>(data) {
+            Ok(payload) if payload.is_object() => payload,
+            _ => return,
+        };
+        if let Some("message_stop" | "response.completed") = payload["type"].as_str() {
+            self.ended = true;
+        }
+        add_output_text(&payload, &mut self.output);
+        for candidate in [
+            payload.get("usage"),
+            payload.pointer("/message/usage"),
+            payload.pointer("/response/usage"),
         ] {
-            if let Some(v) = cand.get(key) {
-                merged.insert(key.to_string(), v.clone());
+            let usage = match candidate.and_then(|v| v.as_object()) {
+                Some(usage) => usage,
+                None => continue,
+            };
+            self.found = true;
+            for key in USAGE_KEYS {
+                if let Some(v) = usage.get(key) {
+                    self.merged.insert(key.to_string(), v.clone());
+                }
             }
         }
     }
 }
 
-/// Extract usage from an SSE stream without buffering the whole response.
-/// Understands Anthropic `message_start` / `message_delta`, OpenAI chat final
-/// chunks, and OpenAI Responses `response.completed` events.
+/// Count the text the model produced in one stream event, for the shapes Ctxra meters.
+fn add_output_text(payload: &Value, output: &mut TokenCounter) {
+    let mut add = |value: Option<&Value>| {
+        if let Some(text) = value.and_then(|v| v.as_str()) {
+            output.add(text);
+        }
+    };
+    let delta = payload.get("delta");
+    add(delta); // OpenAI Responses `*.delta`
+    for key in ["text", "thinking", "partial_json"] {
+        add(delta.and_then(|d| d.get(key)));
+    }
+    let choices = payload.get("choices").and_then(|v| v.as_array());
+    for delta in choices.into_iter().flatten().filter_map(|c| c.get("delta")) {
+        add(delta.get("content"));
+        add(delta.get("reasoning_content"));
+        let calls = delta.get("tool_calls").and_then(|v| v.as_array());
+        for call in calls.into_iter().flatten() {
+            add(call.pointer("/function/name"));
+            add(call.pointer("/function/arguments"));
+        }
+    }
+}
+
+/// Usage reported in a complete SSE text.
 pub fn extract_sse_usage(text: &str) -> Option<NormalizedUsage> {
-    let mut merged = Map::new();
-    let mut found = false;
-
-    for line in text.split('\n') {
-        let trimmed = line.trim();
-        let data = match trimmed.strip_prefix("data:") {
-            Some(rest) => rest.trim(),
-            None => continue,
-        };
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        if let Ok(payload) = serde_json::from_str::<Value>(data) {
-            consume_sse_payload(&payload, &mut merged, &mut found);
-        }
-    }
-
-    if found {
-        Some(crate::finops::normalize_usage(Some(&Value::Object(merged))))
-    } else {
-        None
-    }
+    let mut meter = SseUsageMeter::default();
+    meter.push(text.as_bytes());
+    meter.reported()
 }
 
 /* -------------------------------------------------------------------------- */
@@ -715,6 +810,15 @@ fn action_headers(decision: &PreflightResult) -> Vec<(String, String)> {
     headers
 }
 
+/// Claude Code sends the first two headers; Codex sends `session-id`.
+fn caller_of(headers: &HeaderMap) -> Caller {
+    let id = |name: &str| clean_id(headers.get(name).and_then(|v| v.to_str().ok()));
+    Caller {
+        session_id: id("x-claude-code-session-id").or_else(|| id("session-id")),
+        agent_id: id("x-claude-code-agent-id"),
+    }
+}
+
 async fn handle_metered(
     state: ProxyState,
     req: Request<Body>,
@@ -756,7 +860,9 @@ async fn handle_metered(
         }
     };
 
-    let decision = state.engine.preflight(&parsed);
+    let decision = state
+        .engine
+        .preflight_from(&parsed, caller_of(&parts.headers));
     tracing::debug!(
         path = %path,
         action = decision.action.as_str(),
@@ -948,7 +1054,7 @@ async fn forward_metered(
         let inner = resp.bytes_stream();
         let stream = SseStream {
             inner: Box::pin(inner),
-            captured: Vec::new(),
+            meter: SseUsageMeter::default(),
             state: state.clone(),
             decision,
             method: method.to_string(),
@@ -1012,11 +1118,16 @@ async fn forward_metered(
     };
 
     let mut usage: Option<Value> = None;
+    let mut output_tokens_est = 0;
     if buf.len() <= MAX_RESPONSE_CAPTURE_BYTES && content_type.contains("json") {
         if let Ok(parsed) = serde_json::from_slice::<Value>(&buf) {
             if let Some(obj) = parsed.as_object() {
-                if let Some(u) = obj.get("usage") {
-                    usage = Some(u.clone());
+                usage = obj.get("usage").filter(|u| u.is_object()).cloned();
+                let output = ["content", "choices", "output"]
+                    .iter()
+                    .find_map(|key| obj.get(*key).filter(|v| !v.is_null()));
+                if let (None, Some(output)) = (&usage, output) {
+                    output_tokens_est = estimate_tokens(&canonical_json(output));
                 }
             }
         }
@@ -1030,6 +1141,7 @@ async fn forward_metered(
         &decision,
         RecordOptions {
             usage,
+            output_tokens_est,
             outcome,
             http_status: Some(status),
             ..Default::default()
@@ -1075,7 +1187,7 @@ async fn forward_metered(
 
 struct SseStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    captured: Vec<u8>,
+    meter: SseUsageMeter,
     state: ProxyState,
     decision: PreflightResult,
     method: String,
@@ -1091,22 +1203,22 @@ impl SseStream {
             return;
         }
         self.finalized = true;
-        let text = String::from_utf8_lossy(&self.captured).to_string();
-        let usage = extract_sse_usage(&text);
+        let interrupted = outcome_override.is_some();
         let outcome = outcome_override.unwrap_or(if self.status >= 400 {
             RecordOutcome::Error
         } else {
             RecordOutcome::Completed
         });
-        let normalized = if outcome == RecordOutcome::Completed {
-            usage
-        } else {
-            None
-        };
+        // The provider bills what it already produced, also when the client stops listening.
+        let settled = (self.status < 400).then(|| {
+            let prompt_tokens = self.decision.features.prompt_tokens;
+            self.meter.settle(prompt_tokens, interrupted)
+        });
         let rec = self.state.engine.record(
             &self.decision,
             RecordOptions {
-                normalized_usage: normalized,
+                usage_estimated: settled.as_ref().map_or(false, |(_, estimated)| *estimated),
+                normalized_usage: settled.map(|(usage, _)| usage),
                 outcome,
                 http_status: Some(self.status),
                 ..Default::default()
@@ -1131,6 +1243,14 @@ impl SseStream {
     }
 }
 
+/// Dropped before the end: the client disconnected.
+impl Drop for SseStream {
+    fn drop(&mut self) {
+        let interrupted = !self.finalized && !self.meter.ended();
+        self.finalize(interrupted.then_some(RecordOutcome::Error));
+    }
+}
+
 impl Stream for SseStream {
     type Item = Result<Bytes, std::io::Error>;
 
@@ -1138,11 +1258,7 @@ impl Stream for SseStream {
         let this = self.get_mut();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
-                if this.captured.len() < MAX_SSE_CAPTURE_BYTES {
-                    let room = MAX_SSE_CAPTURE_BYTES - this.captured.len();
-                    let take = room.min(chunk.len());
-                    this.captured.extend_from_slice(&chunk[..take]);
-                }
+                this.meter.push(&chunk);
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(error))) => {
@@ -1380,6 +1496,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tag = format!(
+            "{}-{}",
+            tag,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let dir = std::env::temp_dir().join(format!(
             "ctxra-prom-{}-{}-{}",
             tag,
@@ -1414,6 +1536,7 @@ mod tests {
                 output_tokens: 7,
                 cache_read_tokens: 90,
                 cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
                 cache_reported: true,
             }
         );

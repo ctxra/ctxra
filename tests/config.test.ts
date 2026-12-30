@@ -103,6 +103,32 @@ test('mergeConfig: partial price rows inherit from the existing row', () => {
   assert.equal(merged.prices['my-model']?.outputPerMTok, base.prices.default?.outputPerMTok);
 });
 
+test('mergeConfig: longContext can be overridden, removed or added', () => {
+  const merged = mergeConfig(defaultConfig(), {
+    prices: {
+      'claude-haiku-5-5': { longContext: { inputPerMTok: 0.4 } },
+      'gpt-5.5': { longContext: null },
+      'my-model': { inputPerMTok: 1, longContext: { overPromptTokens: 1000, outputPerMTok: 99 } },
+    },
+  });
+  assert.equal(merged.prices['claude-haiku-5-5']?.longContext?.inputPerMTok, 0.4);
+  assert.equal(merged.prices['claude-haiku-5-5']?.longContext?.overPromptTokens, 100_000);
+  assert.equal(merged.prices['gpt-5.5']?.longContext, undefined);
+  assert.equal(merged.prices['my-model']?.longContext?.inputPerMTok, 1);
+  assert.equal(merged.prices['my-model']?.longContext?.outputPerMTok, 99);
+  assert.throws(
+    () => mergeConfig(defaultConfig(), { prices: { 'my-model': { longContext: { inputPerMTok: 1 } } } }),
+    /longContext\.overPromptTokens/,
+  );
+});
+
+test('resolvePrice: current models have their own row', () => {
+  const config = defaultConfig();
+  for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'gpt-6.3-astra']) {
+    assert.equal(resolvePrice(config, model).estimated, false, model);
+  }
+});
+
 test('resolvePrice: exact, longest-prefix, and default fallback', () => {
   const config = defaultConfig();
 

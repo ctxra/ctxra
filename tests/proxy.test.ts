@@ -43,6 +43,16 @@ async function fakeUpstream(options: { stream?: boolean; usage?: Record<string, 
         return;
       }
 
+      // A test can script the stream itself: metadata.sse lists the raw chunks, and
+      // metadata.hang keeps the connection open after them.
+      const script = (JSON.parse(hits[hits.length - 1]?.body || '{}') as { metadata?: { sse?: string[]; hang?: boolean } }).metadata;
+      if (script?.sse) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const chunk of script.sse) res.write(chunk);
+        if (!script.hang) res.end();
+        return;
+      }
+
       if (options.stream === true) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
         res.write(
@@ -220,6 +230,88 @@ test('POST /v1/messages: streams SSE through and still meters the usage frames',
   assert.equal(metrics.cache.hitRatio, 0.9);
 });
 
+function scriptedStream(chunks: string[], hang = false): Record<string, unknown> {
+  return { ...messageBody('stream this please'), stream: true, metadata: { sse: chunks, hang } };
+}
+
+const sse = (payload: unknown): string => `data: ${JSON.stringify(payload)}\n\n`;
+
+test('session and agent headers: split the spend and still reach upstream', async () => {
+  const { proxy, upstream } = await startHarness();
+  const send = async (headers: Record<string, string>): Promise<void> => {
+    const init = { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(messageBody()) };
+    await (await fetch(`${proxy.url}/v1/messages`, init)).text();
+  };
+  await send({ 'x-claude-code-session-id': 'claude-1' });
+  await send({ 'x-claude-code-session-id': 'claude-1', 'x-claude-code-agent-id': 'agent-1' });
+  await send({ 'session-id': 'codex-1' });
+  await send({ 'session-id': 'not an id' });
+
+  const { bySession } = proxy.engine.snapshot();
+  assert.deepEqual(Object.keys(bySession).sort(), ['claude-1', 'codex-1', 'unattributed']);
+  assert.deepEqual(Object.keys(bySession['claude-1']?.agents ?? {}), ['main', 'agent-1']);
+  assert.equal(upstream.hits[0]?.headers['x-claude-code-session-id'], 'claude-1');
+});
+
+test('stream without usage: charged from an estimate and marked as one', async () => {
+  const { proxy, dataDir } = await startHarness();
+  const chunks = [sse({ choices: [{ delta: { content: 'a'.repeat(400) } }] }), 'data: [DONE]\n\n'];
+  await (await post(proxy, '/v1/chat/completions', scriptedStream(chunks))).text();
+
+  const snapshot = proxy.engine.snapshot();
+  assert.equal(snapshot.requestStats.completed, 1);
+  assert.equal(snapshot.tokens.output, 100);
+  assert.ok(snapshot.tokens.input > 0);
+  assert.ok(snapshot.costUsd > 0);
+  assert.match(fs.readFileSync(path.join(dataDir, '.ctxra', 'usage.jsonl'), 'utf8'), /"usageEstimated":true/);
+});
+
+async function snapshotAfterDisconnect(proxy: RunningProxy, chunks: string[]): Promise<ReturnType<FinOpsEngine['snapshot']>> {
+  const reader = (await post(proxy, '/v1/messages', scriptedStream(chunks, true))).body!.getReader();
+  let missing = chunks.join('').length;
+  while (missing > 0) missing -= (await reader.read()).value?.length ?? 0;
+  await reader.cancel();
+  for (let i = 0; i < 200; i += 1) {
+    const snapshot = proxy.engine.snapshot();
+    if (snapshot.requestStats.total === 1) return snapshot;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('the interrupted request was never recorded');
+}
+
+test('stream cut by the client: what was already produced is still charged', async () => {
+  const { proxy } = await startHarness();
+  const snapshot = await snapshotAfterDisconnect(proxy, [
+    sse({ type: 'message_start', message: { usage: { input_tokens: 100_000, output_tokens: 1 } } }),
+    sse({ type: 'content_block_delta', delta: { text: 'a'.repeat(400) } }),
+  ]);
+  assert.equal(snapshot.requestStats.errors, 1);
+  assert.equal(snapshot.tokens.input, 100_000);
+  assert.equal(snapshot.tokens.output, 100);
+  assert.equal(snapshot.costUsd, 0.3015);
+});
+
+test('hanging up after the last event is not an interruption', async () => {
+  const { proxy } = await startHarness();
+  const snapshot = await snapshotAfterDisconnect(proxy, [
+    sse({ type: 'message_start', message: { usage: { input_tokens: 100, output_tokens: 1 } } }),
+    sse({ type: 'content_block_delta', delta: { text: 'a'.repeat(400) } }),
+    sse({ type: 'message_delta', usage: { output_tokens: 50 } }),
+    sse({ type: 'message_stop' }),
+  ]);
+  assert.equal(snapshot.requestStats.completed, 1);
+  assert.equal(snapshot.tokens.output, 50);
+});
+
+test('streams over 4 MB are metered to the end', async () => {
+  const { proxy } = await startHarness();
+  const chunks = [sse({ type: 'message_start', message: { usage: { input_tokens: 100, output_tokens: 1 } } })];
+  for (let i = 0; i < 5; i += 1) chunks.push(sse({ type: 'ping', pad: 'a'.repeat(1 << 20) }));
+  chunks.push(sse({ type: 'message_delta', usage: { output_tokens: 20_000 } }));
+  await (await post(proxy, '/v1/messages', scriptedStream(chunks))).text();
+  assert.equal(proxy.engine.snapshot().tokens.output, 20_000);
+});
+
 test('POST /v1/chat/completions: OpenAI-shaped requests are metered too', async () => {
   const { proxy, upstream } = await startHarness({}, {
     usage: { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 800 } },
@@ -367,6 +459,7 @@ test('extractSseUsage: merges message_start and message_delta usage', () => {
     outputTokens: 7,
     cacheReadTokens: 90,
     cacheCreationTokens: 0,
+    cacheCreation1hTokens: 0,
     cacheReported: true,
   });
   assert.equal(extractSseUsage('event: ping\ndata: {"type":"ping"}'), null);

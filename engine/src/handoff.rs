@@ -780,6 +780,12 @@ mod tests {
     const NOW: i64 = 1_798_592_400_000; // 2026-12-30T01:00:00.000Z
 
     fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tag = format!(
+            "{}-{}",
+            tag,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let dir = std::env::temp_dir().join(format!(
             "ctxra-handoff-{}-{}-{}",
             tag,

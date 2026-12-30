@@ -1,16 +1,20 @@
 import http from 'node:http';
 import https from 'node:https';
+import { StringDecoder } from 'node:string_decoder';
 import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import { CTXRA_VERSION, type CtxraConfig } from '../core/config.js';
 import {
   FinOpsEngine,
+  cleanId,
   normalizeUsage,
   type Action,
+  type Caller,
   type FinOpsSnapshot,
   type NormalizedUsage,
   type PreflightResult,
+  type RecordOptions,
 } from '../core/finops.js';
-import { isRecord, shortHash } from '../core/tokens.js';
+import { TokenCounter, canonicalJson, estimateTokens, isRecord, shortHash } from '../core/tokens.js';
 
 /** POST endpoints whose JSON bodies/responses are metered and guarded. */
 export const METERED_PATHS: ReadonlySet<string> = new Set(['/v1/messages', '/v1/chat/completions', '/v1/responses']);
@@ -29,7 +33,20 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_RESPONSE_CAPTURE_BYTES = 32 * 1024 * 1024;
-const MAX_SSE_CAPTURE_BYTES = 4 * 1024 * 1024;
+/** One stream event larger than this is passed through but not read. */
+const MAX_SSE_LINE_CHARS = 4 * 1024 * 1024;
+
+const USAGE_KEYS = [
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'cache_creation',
+  'prompt_tokens',
+  'completion_tokens',
+  'prompt_tokens_details',
+  'input_tokens_details',
+];
 
 export interface ProxyRequestLog {
   type: 'request';
@@ -187,17 +204,99 @@ function copyResponseHeaders(headers: IncomingHttpHeaders, drop: Set<string>): O
   return out;
 }
 
-/**
- * Extract usage from an SSE stream without buffering the whole response.
- * Understands Anthropic `message_start` / `message_delta`, OpenAI chat final
- * chunks, and OpenAI Responses `response.completed` events.
- */
-export function extractSseUsage(text: string): NormalizedUsage | null {
-  const merged: Record<string, unknown> = {};
-  let found = false;
+/** Text the model produced in one stream event, for the shapes Ctxra meters. */
+function outputTextOf(payload: Record<string, unknown>): string {
+  if (typeof payload.delta === 'string') return payload.delta; // OpenAI Responses `*.delta`
+  const parts: unknown[] = [];
+  if (isRecord(payload.delta)) parts.push(payload.delta.text, payload.delta.thinking, payload.delta.partial_json);
+  if (Array.isArray(payload.choices)) {
+    for (const choice of payload.choices) {
+      if (!isRecord(choice) || !isRecord(choice.delta)) continue;
+      parts.push(choice.delta.content, choice.delta.reasoning_content);
+      if (!Array.isArray(choice.delta.tool_calls)) continue;
+      for (const call of choice.delta.tool_calls) {
+        if (isRecord(call) && isRecord(call.function)) parts.push(call.function.name, call.function.arguments);
+      }
+    }
+  }
+  return parts.filter((part) => typeof part === 'string').join('');
+}
 
-  const consume = (payload: unknown): void => {
+/**
+ * Reads usage out of an SSE stream line by line, so streams of any length are
+ * metered. Understands Anthropic `message_start` / `message_delta`, OpenAI chat
+ * final chunks, and OpenAI Responses `response.completed` events, and counts the
+ * streamed text for when the provider's final numbers never arrive.
+ */
+export class SseUsageMeter {
+  private readonly decoder = new StringDecoder('utf8');
+  private readonly merged: Record<string, unknown> = {};
+  private readonly output = new TokenCounter();
+  private line = '';
+  private skipping = false;
+  private found = false;
+  private ended = false;
+
+  push(chunk: Buffer): void {
+    const parts = this.decoder.write(chunk).split('\n');
+    const last = parts.pop() ?? '';
+    for (const part of parts) {
+      if (!this.skipping) this.consumeLine(this.line + part);
+      this.line = '';
+      this.skipping = false;
+    }
+    if (!this.skipping) this.line += last;
+    if (this.line.length > MAX_SSE_LINE_CHARS) {
+      this.line = '';
+      this.skipping = true;
+    }
+  }
+
+  private flush(): void {
+    this.consumeLine(this.line);
+    this.line = '';
+  }
+
+  /** The provider sent its last event, so nothing is missing even if the client hangs up now. */
+  hasEnded(): boolean {
+    this.flush();
+    return this.ended;
+  }
+
+  /** Usage the provider reported so far, or null. */
+  reported(): NormalizedUsage | null {
+    this.flush();
+    return this.found ? normalizeUsage(this.merged) : null;
+  }
+
+  /** What to charge: the reported numbers, completed with estimates where the stream left gaps. */
+  settle(promptTokens: number, interrupted: boolean): { normalizedUsage: NormalizedUsage; usageEstimated: boolean } {
+    const reported = this.reported();
+    const outputTokens = this.output.tokens;
+    if (reported === null) {
+      return { normalizedUsage: { ...normalizeUsage(null), inputTokens: promptTokens, outputTokens }, usageEstimated: true };
+    }
+    // The final output count comes last, so a cut stream only has the placeholder from its start.
+    if (interrupted && outputTokens > reported.outputTokens) {
+      return { normalizedUsage: { ...reported, outputTokens }, usageEstimated: true };
+    }
+    return { normalizedUsage: reported, usageEstimated: false };
+  }
+
+  private consumeLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const data = trimmed.slice(5).trim();
+    if (data === '[DONE]') this.ended = true;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      return; // Non-JSON event payload — ignore.
+    }
     if (!isRecord(payload)) return;
+    if (payload.type === 'message_stop' || payload.type === 'response.completed') this.ended = true;
+    this.output.add(outputTextOf(payload));
     const candidates: unknown[] = [
       payload.usage,
       isRecord(payload.message) ? payload.message.usage : undefined,
@@ -205,35 +304,19 @@ export function extractSseUsage(text: string): NormalizedUsage | null {
     ];
     for (const candidate of candidates) {
       if (!isRecord(candidate)) continue;
-      found = true;
-      for (const key of [
-        'input_tokens',
-        'output_tokens',
-        'cache_read_input_tokens',
-        'cache_creation_input_tokens',
-        'prompt_tokens',
-        'completion_tokens',
-        'prompt_tokens_details',
-        'input_tokens_details',
-      ]) {
-        if (candidate[key] !== undefined) merged[key] = candidate[key];
+      this.found = true;
+      for (const key of USAGE_KEYS) {
+        if (candidate[key] !== undefined) this.merged[key] = candidate[key];
       }
     }
-  };
-
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const data = trimmed.slice(5).trim();
-    if (data === '' || data === '[DONE]') continue;
-    try {
-      consume(JSON.parse(data));
-    } catch {
-      // Non-JSON event payload — ignore.
-    }
   }
+}
 
-  return found ? normalizeUsage(merged) : null;
+/** Usage reported in a complete SSE text, or null. */
+export function extractSseUsage(text: string): NormalizedUsage | null {
+  const meter = new SseUsageMeter();
+  meter.push(Buffer.from(text, 'utf8'));
+  return meter.reported();
 }
 
 interface PromSample {
@@ -460,6 +543,14 @@ function handleMetrics(res: ServerResponse, parsed: URL, ctx: HandlerContext): v
   );
 }
 
+/** Claude Code sends the first two headers; Codex sends `session-id`. */
+function callerOf(headers: IncomingHttpHeaders): Caller {
+  return {
+    sessionId: cleanId(headers['x-claude-code-session-id']) ?? cleanId(headers['session-id']),
+    agentId: cleanId(headers['x-claude-code-agent-id']),
+  };
+}
+
 async function handleMetered(
   req: IncomingMessage,
   res: ServerResponse,
@@ -486,7 +577,7 @@ async function handleMetered(
     return;
   }
 
-  const decision = ctx.engine.preflight(body);
+  const decision = ctx.engine.preflight(body, callerOf(req.headers));
 
   if (decision.action === 'block') {
     ctx.engine.record(decision, { outcome: 'blocked', httpStatus: 429 });
@@ -559,8 +650,8 @@ function forwardMetered(
       const outHeaders = copyResponseHeaders(upRes.headers, new Set(['content-length']));
       Object.assign(outHeaders, actionHeaders);
 
-      const recordAndLog = (outcome: 'completed' | 'error', usage: unknown, normalizedUsage?: NormalizedUsage): void => {
-        const rec = ctx.engine.record(decision, { usage, normalizedUsage, outcome, httpStatus: status });
+      const recordAndLog = (outcome: 'completed' | 'error', usage: Partial<RecordOptions> = {}): void => {
+        const rec = ctx.engine.record(decision, { ...usage, outcome, httpStatus: status });
         ctx.logger({
           type: 'request',
           method: req.method ?? 'POST',
@@ -578,25 +669,24 @@ function forwardMetered(
 
       if (isSse) {
         res.writeHead(status, outHeaders);
-        const chunks: Buffer[] = [];
-        let captured = 0;
+        const meter = new SseUsageMeter();
         upRes.on('data', (chunk: Buffer) => {
           if (!res.writableEnded) res.write(chunk);
-          if (captured < MAX_SSE_CAPTURE_BYTES) {
-            chunks.push(chunk);
-            captured += chunk.length;
-          }
+          meter.push(chunk);
         });
         upRes.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          recordAndLog(status >= 400 ? 'error' : 'completed', null, extractSseUsage(text) ?? undefined);
+          if (status >= 400) recordAndLog('error');
+          else recordAndLog('completed', meter.settle(decision.features.promptTokens, false));
           if (!res.writableEnded) res.end();
           finish();
         });
         upRes.on('error', (error: Error) => {
           if (!res.writableEnded) res.destroy();
           ctx.logger({ type: 'error', path: parsed.pathname, message: error.message });
-          recordAndLog('error', null);
+          // The provider bills what it already produced, also when the client stops listening.
+          const interrupted = !meter.hasEnded();
+          if (status >= 400) recordAndLog('error');
+          else recordAndLog(interrupted ? 'error' : 'completed', meter.settle(decision.features.promptTokens, interrupted));
           finish();
         });
         return;
@@ -616,16 +706,21 @@ function forwardMetered(
       upRes.on('end', () => {
         const buf = Buffer.concat(chunks);
         let usage: unknown = null;
+        let outputTokensEst = 0;
         if (!overflowed && contentType.includes('json')) {
           try {
             const parsedBody: unknown = JSON.parse(buf.toString('utf8'));
-            if (isRecord(parsedBody) && parsedBody.usage !== undefined) usage = parsedBody.usage;
+            if (isRecord(parsedBody)) {
+              usage = parsedBody.usage;
+              const output = parsedBody.content ?? parsedBody.choices ?? parsedBody.output;
+              if (!isRecord(usage) && output !== undefined) outputTokensEst = estimateTokens(canonicalJson(output));
+            }
           } catch {
             usage = null;
           }
         }
         const outcome = status >= 400 ? 'error' : 'completed';
-        const rec = ctx.engine.record(decision, { usage, outcome, httpStatus: status });
+        const rec = ctx.engine.record(decision, { usage, outputTokensEst, outcome, httpStatus: status });
         ctx.logger({
           type: 'request',
           method: req.method ?? 'POST',
@@ -653,7 +748,7 @@ function forwardMetered(
       });
       upRes.on('error', (error: Error) => {
         ctx.logger({ type: 'error', path: parsed.pathname, message: error.message });
-        if (!settled) recordAndLog('error', null);
+        if (!settled) recordAndLog('error');
         if (!res.headersSent) {
           sendJson(res, 502, errorBody('ctxra_upstream_error', `Upstream stream failed: ${error.message}`), actionHeaders);
         } else if (!res.writableEnded) {
