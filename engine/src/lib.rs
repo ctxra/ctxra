@@ -4,6 +4,7 @@
 //! the same config precedence, hashing, budget verdicts, handoff packet schema, secret
 //! guard patterns, proxy endpoints and HTTP headers.
 
+pub mod claude_log;
 pub mod cli;
 pub mod config;
 pub mod finops;

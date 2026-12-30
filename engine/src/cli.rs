@@ -1,5 +1,6 @@
 //! `clap`-based CLI: `init`, `proxy`, `metrics`, `handoff create|show|list|validate`.
 
+use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
 use crate::config::{
     default_config, default_config_path, load_config, CtxraConfig, LoadConfigOptions, LoadedConfig,
     CTXRA_VERSION,
@@ -99,6 +100,10 @@ the whole session.
   ctxra handoff create --goal \"Ship the proxy\" [--from codex --to claude-code]
       Quick packet with only a goal.
 
+  ctxra handoff create --session latest
+      Draft a packet from a Claude Code session log on this computer, without calling a model.
+      Takes latest (this folder), a session id from `ctxra metrics`, or a .jsonl file.
+
   ctxra handoff show [id] [--format md|json] [--out <file>]
       Print a saved packet (default: the latest).
 
@@ -153,11 +158,12 @@ Options:
 
 fn handoff_create_usage() -> String {
     format!(
-        "Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
+        "Usage: ctxra handoff create (--file <handoff.json> | --goal <text> | --session <id>) [options]
 
 Options:
   --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)
   --goal <text>        Quick goal without an input file
+  --session <id>       Draft from a Claude Code session log: latest, a session id, or a .jsonl file
   --from <agent>       Sending agent (default: claude-code, or \"from\" in the input)
   --to <agent>         Receiving agent
   --project <name>     Project label
@@ -263,6 +269,8 @@ struct HandoffCreateCmd {
     file: Option<String>,
     #[arg(long)]
     goal: Option<String>,
+    #[arg(long)]
+    session: Option<String>,
     #[arg(long)]
     from: Option<String>,
     #[arg(long)]
@@ -784,7 +792,7 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
         }
         if !idle.sessions.is_empty() {
             lines.push(
-                "    → start a new session from a handoff packet instead: ctxra handoff create"
+                "    → start a new session from a handoff packet instead: ctxra handoff create --session <id>"
                     .to_string(),
             );
         }
@@ -1021,6 +1029,31 @@ fn open_handoff_store(
     Some(HandoffStore::new(data_dir.join("handoffs.jsonl")))
 }
 
+fn draft_from_session(io: &CliIo, session: &str) -> Result<(PathBuf, Map<String, Value>), String> {
+    let env = |name: &str| {
+        let value = match io.env.is_empty() {
+            true => std::env::var(name).ok(),
+            false => io.env.get(name).cloned(),
+        };
+        value.filter(|v| !v.is_empty()).map(PathBuf::from)
+    };
+    let config_dir =
+        env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| env("HOME").unwrap_or_default().join(".claude"));
+    let unreadable = |error: std::io::Error| format!("Cannot read the session log: {error}\n");
+    let path = find_claude_log(session, &config_dir, &io.cwd)
+        .map_err(unreadable)?
+        .ok_or_else(|| {
+            format!(
+                "No Claude Code session log for \"{session}\" (looked in {}).\n",
+                config_dir.display()
+            )
+        })?;
+    let log = std::fs::read(&path).map_err(unreadable)?;
+    let draft = read_claude_log(&String::from_utf8_lossy(&log))
+        .ok_or_else(|| format!("{} has no user request to hand off.\n", path.display()))?;
+    Ok((path, draft))
+}
+
 fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
     let usage = handoff_create_usage();
     let Some(cmd) = parse_cli::<HandoffCreateCmd>(args, &usage, io) else {
@@ -1047,9 +1080,16 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
         return 1;
     }
 
-    if cmd.file.is_none() && cmd.goal.is_none() {
+    if cmd.file.is_some() && cmd.session.is_some() {
         io.err(&format!(
-            "Provide --file <handoff.json> or --goal <text>.\n\n{}",
+            "Use either --file or --session, not both.\n\n{}",
+            usage
+        ));
+        return 1;
+    }
+    if cmd.file.is_none() && cmd.goal.is_none() && cmd.session.is_none() {
+        io.err(&format!(
+            "Provide --file <handoff.json> or --goal <text> or --session <id>.\n\n{}",
             usage
         ));
         return 1;
@@ -1076,6 +1116,20 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
             Value::Object(map) => input_record = map,
             _ => {
                 io.err(&format!("{} must contain a JSON object\n", file_flag));
+                return 1;
+            }
+        }
+    }
+
+    let mut log_path: Option<PathBuf> = None;
+    if let Some(session) = &cmd.session {
+        match draft_from_session(io, session) {
+            Ok((path, draft)) => {
+                log_path = Some(path);
+                input_record = draft;
+            }
+            Err(message) => {
+                io.err(&message);
                 return 1;
             }
         }
@@ -1125,6 +1179,10 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
                 ids.join(", ")
             );
         }
+    }
+
+    if log_path.is_some() {
+        input_value = fit_session_draft(&input_value);
     }
 
     let packet = match create_handoff_packet_with_options(
@@ -1184,6 +1242,15 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
         return 1;
     }
 
+    if let Some(path) = &log_path {
+        io.err(&format!(
+            "drafted from {} without calling a model\n",
+            display_path(&io.cwd, path)
+        ));
+        io.err(
+            "note: decisions are not in the log; add them yourself before you paste the packet\n",
+        );
+    }
     if !findings_summary.is_empty() {
         io.err(&findings_summary);
     }
@@ -1845,5 +1912,137 @@ mod tests {
         let (code, _, err) = cli(&dir, &["proxy", "--port", "abc"]).await;
         assert_eq!(code, 1);
         assert!(err.contains("--port must be a number"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handoff_create_session_drafts_from_a_log() {
+        let dir = temp_dir("session");
+        let log = include_str!("../../tests/fixtures/claude-session.jsonl");
+        std::fs::write(dir.join("log.jsonl"), log).unwrap();
+        let args = [
+            "handoff",
+            "create",
+            "--session",
+            "log.jsonl",
+            "--format",
+            "json",
+        ];
+        let (code, out, err) = cli(&dir, &args).await;
+        assert_eq!(code, 0, "{err}");
+        let packet: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(packet["goal"], "Refund endpoint");
+        assert_eq!(packet["project"], "shop");
+        assert_eq!(
+            packet["touchedFiles"],
+            json!([
+                { "path": "/etc/shop.conf", "change": "edited once" },
+                { "path": "src/refund.ts", "change": "written, edited 2 times" },
+                { "path": "src/routes.ts", "change": "edited once" },
+            ])
+        );
+        assert_eq!(
+            packet["failedAttempts"],
+            json!([
+                { "attempt": "Bash: npm run e2e", "error": "Exit code 1 connection refused" },
+                { "attempt": "Edit: /work/shop/src/never.ts", "error": "String to replace not found in file." },
+            ])
+        );
+        assert_eq!(
+            packet["nextSteps"],
+            json!([
+                { "step": "Continue from the last request: 환불 한도를 10만원으로 넣어 줘" },
+                { "step": "The last session stopped here, in its own words: 한도 검사를 넣었습니다. e2e는 아직 실패합니다." },
+                { "step": "Check `git status` first: files changed by shell commands are not listed here." },
+            ])
+        );
+        assert!(
+            err.contains("drafted from log.jsonl without calling a model"),
+            "{err}"
+        );
+        assert!(err.contains("decisions are not in the log"), "{err}");
+
+        let (_, out, _) = cli(&dir, &[&args[..], &["--goal", "Ship refunds"]].concat()).await;
+        let packet: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(packet["goal"], "Ship refunds");
+    }
+
+    #[tokio::test]
+    async fn handoff_create_session_fits_and_masks_before_cutting() {
+        let dir = temp_dir("session-long");
+        // The 1,200-character cut lands inside the key.
+        let secret = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(8));
+        let text = format!("{}{} {}", "x ".repeat(590), secret, "긴 요청 ".repeat(4000));
+        let row = json!({ "type": "user", "cwd": "/work/shop", "message": { "role": "user", "content": text } });
+        std::fs::write(dir.join("long.jsonl"), row.to_string()).unwrap();
+        let args = [
+            "handoff",
+            "create",
+            "--session",
+            "long.jsonl",
+            "--format",
+            "json",
+        ];
+        let (code, out, err) = cli(&dir, &args).await;
+        assert_eq!(code, 0, "{err}");
+        let packet: Value = serde_json::from_str(&out).unwrap();
+        assert!(packet["tokenBudget"]["remaining"].as_i64().unwrap() >= 0);
+        assert!(!out.contains("sk-ant-api03"));
+        let stored = std::fs::read_to_string(dir.join(".ctxra").join("handoffs.jsonl")).unwrap();
+        assert!(!stored.contains("sk-ant-api03"));
+    }
+
+    #[test]
+    fn find_claude_log_by_folder_or_id() {
+        let config = temp_dir("claude-config");
+        let project = config.join("projects").join("-work-my-shop");
+        std::fs::create_dir_all(&project).unwrap();
+        for (name, at) in [("new-1.jsonl", 2000), ("old-1.jsonl", 1000)] {
+            let file = std::fs::File::create(project.join(name)).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at))
+                .unwrap();
+        }
+        let find =
+            |session: &str, cwd: &str| find_claude_log(session, &config, Path::new(cwd)).unwrap();
+        assert_eq!(
+            find("latest", "/work/my_shop"),
+            Some(project.join("new-1.jsonl"))
+        );
+        assert_eq!(find("latest", "/work/other"), None);
+        assert_eq!(
+            find("old-1", "/work/other"),
+            Some(project.join("old-1.jsonl"))
+        );
+        assert_eq!(find("../-work-my-shop/old-1", "/work/other"), None);
+    }
+
+    #[tokio::test]
+    async fn handoff_create_session_reports_missing_logs() {
+        let dir = temp_dir("session-missing");
+        let (code, _, err) = cli(&dir, &["handoff", "create", "--session", "missing.jsonl"]).await;
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("No Claude Code session log for \"missing.jsonl\""),
+            "{err}"
+        );
+
+        std::fs::write(dir.join("empty.jsonl"), "").unwrap();
+        let (code, _, err) = cli(&dir, &["handoff", "create", "--session", "empty.jsonl"]).await;
+        assert_eq!(code, 1);
+        assert!(err.contains("no user request to hand off"), "{err}");
+
+        let args = [
+            "handoff",
+            "create",
+            "--session",
+            "latest",
+            "--file",
+            "a.json",
+        ];
+        let (code, _, err) = cli(&dir, &args).await;
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("Use either --file or --session, not both"),
+            "{err}"
+        );
     }
 }

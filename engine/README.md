@@ -52,7 +52,7 @@ claude "refactor the parser"     # metered, guarded, and blocked at the caps
 | `init` | `--force`, `--config <path>` |
 | `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--quiet` |
 | `metrics` | `--url`, `--json`, `--prometheus`, `--timeout`, `--config`, `--data-dir` |
-| `handoff create` | `--file`, `--goal`, `--from`, `--to`, `--project`, `--limit`, `--format md\|json`, `--allow-over-budget`, `--no-redact`, `--data-dir`, `--config` |
+| `handoff create` | `--file`, `--goal`, `--session`, `--from`, `--to`, `--project`, `--limit`, `--format md\|json`, `--allow-over-budget`, `--no-redact`, `--data-dir`, `--config` |
 | `handoff show` | `[id\|latest]`, `--format md\|json`, `--out <file>`, `--data-dir`, `--config` |
 | `handoff list` | `--limit`, `--json`, `--data-dir`, `--config` |
 | `handoff validate` | `<file>`, `--json` |
