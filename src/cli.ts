@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -10,6 +9,7 @@ import {
   defaultConfigPath,
   loadConfig,
   type ConfigOverrides,
+  type CtxraConfig,
   type LoadedConfig,
 } from './core/config.js';
 import { FinOpsEngine, MAIN_AGENT, type FinOpsSnapshot } from './core/finops.js';
@@ -24,6 +24,7 @@ import {
 } from './core/handoff.js';
 import { HandoffStore } from './core/handoff-store.js';
 import { findClaudeLog, fitSessionDraft, readClaudeLog, type SessionDraft } from './core/claude-log.js';
+import { AUDIT_DAYS, auditClaudeLogs, claudeConfigDir, detectClaude, type ClaudeInstall, type LogAudit } from './core/claude-audit.js';
 import { createSecretGuard, redactDeep } from './core/secret-guard.js';
 import { isRecord } from './core/tokens.js';
 import {
@@ -57,6 +58,7 @@ USAGE
 COMMANDS
   init       Create .ctxra/config.json with default budgets, loop guard, and pricing
   proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
+  audit      Sum up what your Claude Code sessions cost in the last 30 days
   metrics    Show spend, prompt-cache rate, loop stats, and budget status
   handoff    Create and inspect ~2,000-token handoff packets between agents
 
@@ -223,6 +225,75 @@ async function cmdInit(args: string[], io: CliIO): Promise<number> {
       '',
     ].join('\n'),
   );
+  const config = loadConfigOrReport(io, configFlag);
+  if (!config) return 1;
+  io.stdout(`\n${formatAudit(...runAudit(config.config, io))}`);
+  return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                    audit                                   */
+/* -------------------------------------------------------------------------- */
+
+function runAudit(config: CtxraConfig, io: CliIO): [ClaudeInstall, LogAudit] {
+  const { host, port } = config.proxy;
+  return [detectClaude(io.env, `http://${host}:${port}`), auditClaudeLogs(config, claudeConfigDir(io.env), io.now())];
+}
+
+const BASE_URL_TEXT: Record<ClaudeInstall['baseUrl'], string> = {
+  default: 'not connected to Ctxra yet',
+  proxy: 'connected to Ctxra',
+  other: 'ANTHROPIC_BASE_URL already points to another address',
+  unreadable: 'settings.json could not be read',
+};
+
+function formatAudit(claude: ClaudeInstall, logs: LogAudit): string {
+  const count = (n: number): string => n.toLocaleString('en-US');
+  const name = !claude.found ? 'Claude Code was not found on PATH' : `Claude Code ${claude.version ?? '(unknown version)'}`;
+  const lines = [`${name} · ${BASE_URL_TEXT[claude.baseUrl]}`, ''];
+  if (logs.responses === 0) {
+    lines.push(`No Claude Code sessions from the last ${AUDIT_DAYS} days on this computer, so there is nothing to sum up yet.`);
+  } else {
+    const share = logs.costUsd > 0 ? logs.idleExtraUsd / logs.costUsd : 0;
+    lines.push(
+      `Your last ${AUDIT_DAYS} days (${count(logs.logFiles)} session logs, read on this computer only)`,
+      `  Sessions / responses       ${count(logs.sessions)} / ${count(logs.responses)}`,
+      `  Cost at API list prices    ${fmtUsd(logs.costUsd)}`,
+      `  Prompt-cache hit rate      ${fmtPct(logs.cacheHitRatio)}`,
+      `  Cache rebuilt after 60+ idle minutes  ${fmtUsd(logs.idleExtraUsd)} extra (${fmtPct(share)}, ${count(logs.idleRewrites)} times)`,
+      'An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.',
+    );
+  }
+  lines.push('', 'Next: ctxra proxy', '');
+  return lines.join('\n');
+}
+
+async function cmdAudit(args: string[], io: CliIO): Promise<number> {
+  const usage = `Usage: ctxra audit [options]
+
+Sums up the Claude Code sessions of the last ${AUDIT_DAYS} days from the logs on this computer.
+Calls no API and prints totals only: no prompts, paths, or session ids.
+
+Options:
+  --json              Print the totals as JSON
+  --config <path>     Config file with your prices (default .ctxra/config.json)
+  -h, --help          Show this help
+`;
+  const parsed = parseOptions(
+    args,
+    { json: { type: 'boolean' }, config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    usage,
+    io,
+  );
+  if (!parsed) return 1;
+  if (parsed.values.help === true) {
+    io.stdout(usage);
+    return 0;
+  }
+  const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'));
+  if (!loaded) return 1;
+  const [claude, logs] = runAudit(loaded.config, io);
+  io.stdout(parsed.values.json === true ? `${JSON.stringify({ claude, days: AUDIT_DAYS, ...logs }, null, 2)}\n` : formatAudit(claude, logs));
   return 0;
 }
 
@@ -694,7 +765,7 @@ Options:
 
   let logPath: string | null = null;
   if (sessionFlag !== undefined) {
-    const configDir = io.env.CLAUDE_CONFIG_DIR || path.join(io.env.HOME || os.homedir(), '.claude');
+    const configDir = claudeConfigDir(io.env);
     let draft: SessionDraft | null;
     try {
       logPath = findClaudeLog(sessionFlag, configDir, io.cwd);
@@ -979,6 +1050,8 @@ export async function runCli(argv: string[], io: Partial<CliIO> = {}): Promise<n
       return 0;
     case 'init':
       return cmdInit(rest, full);
+    case 'audit':
+      return cmdAudit(rest, full);
     case 'proxy':
       return cmdProxy(rest, full);
     case 'metrics':

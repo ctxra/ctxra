@@ -17,6 +17,8 @@ ctxra init
 
 `init` writes `.ctxra/config.json`. Commit it; it contains budgets and prices, not secrets. The ledger (`.ctxra/usage.jsonl`) and handoffs (`.ctxra/handoffs.jsonl`) stay out of git via `.gitignore`.
 
+It ends with four numbers from the Claude Code logs of the last 30 days: sessions and responses, cost at API list prices, prompt-cache hit rate, and what it cost to rebuild the cache after breaks of more than an hour. `ctxra audit` shows them again. The logs are read on your computer, no API is called, and your Claude Code settings are not changed. The cost is an estimate from API list prices, not your bill.
+
 ## 2. Start the proxy
 
 ```bash

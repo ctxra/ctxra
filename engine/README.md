@@ -50,6 +50,7 @@ claude "refactor the parser"     # metered, guarded, and blocked at the caps
 | Command | Options |
 | --- | --- |
 | `init` | `--force`, `--config <path>` |
+| `audit` | `--json`, `--config <path>` |
 | `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--quiet` |
 | `metrics` | `--url`, `--json`, `--prometheus`, `--timeout`, `--config`, `--data-dir` |
 | `handoff create` | `--file`, `--goal`, `--from`, `--to`, `--project`, `--limit`, `--format md\|json`, `--allow-over-budget`, `--no-redact`, `--data-dir`, `--config` |

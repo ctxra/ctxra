@@ -1,5 +1,9 @@
 //! `clap`-based CLI: `init`, `proxy`, `metrics`, `handoff create|auto|show|list|validate`.
 
+use crate::claude_audit::{
+    audit_claude_logs, claude_config_dir, detect_claude, BaseUrlState, ClaudeInstall, LogAudit,
+    AUDIT_DAYS,
+};
 use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
 use crate::config::SecretGuardMode;
 use crate::config::{
@@ -17,7 +21,7 @@ use crate::proxy::{
     ProxyOptions,
 };
 use crate::secret_guard::{create_secret_guard, redact_deep};
-use crate::util::{fmt_pct, fmt_tokens, fmt_usd, now_ms};
+use crate::util::{fmt_pct, fmt_tokens, fmt_usd, group_thousands, now_ms};
 use clap::Parser;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -74,6 +78,7 @@ USAGE
 COMMANDS
   init       Create .ctxra/config.json with default budgets, loop guard, and pricing
   proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
+  audit      Sum up what your Claude Code sessions cost in the last 30 days
   metrics    Show spend, prompt-cache rate, loop stats, and budget status
   handoff    Create and inspect ~2,000-token handoff packets between agents
 
@@ -240,6 +245,21 @@ struct ProxyCmd {
     warn_ratio: Option<String>,
     #[arg(long)]
     quiet: bool,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ctxra audit",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct AuditCmd {
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    config: Option<String>,
     #[arg(short = 'h', long = "help")]
     help: bool,
 }
@@ -508,6 +528,104 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
         ]
         .join("\n"),
     );
+    let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
+        return 1;
+    };
+    let (claude, logs) = run_audit(&loaded.config, io);
+    io.out(&format!("\n{}", format_audit(&claude, &logs)));
+    0
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                    audit                                   */
+/* -------------------------------------------------------------------------- */
+
+fn run_audit(config: &CtxraConfig, io: &CliIo) -> (ClaudeInstall, LogAudit) {
+    let proxy_url = format!("http://{}:{}", config.proxy.host, config.proxy.port);
+    (
+        detect_claude(&io.env, &proxy_url),
+        audit_claude_logs(config, &claude_config_dir(&io.env), (io.now)()),
+    )
+}
+
+fn format_audit(claude: &ClaudeInstall, logs: &LogAudit) -> String {
+    let count = |n: usize| group_thousands(n as i64);
+    let name = if claude.found {
+        let version = claude.version.as_deref().unwrap_or("(unknown version)");
+        format!("Claude Code {version}")
+    } else {
+        "Claude Code was not found on PATH".to_string()
+    };
+    let base_url = match claude.base_url {
+        BaseUrlState::Default => "not connected to Ctxra yet",
+        BaseUrlState::Proxy => "connected to Ctxra",
+        BaseUrlState::Other => "ANTHROPIC_BASE_URL already points to another address",
+        BaseUrlState::Unreadable => "settings.json could not be read",
+    };
+    let mut lines = vec![format!("{name} · {base_url}"), String::new()];
+    if logs.responses == 0 {
+        lines.push(format!("No Claude Code sessions from the last {AUDIT_DAYS} days on this computer, so there is nothing to sum up yet."));
+    } else {
+        let share = if logs.cost_usd > 0.0 {
+            logs.idle_extra_usd / logs.cost_usd
+        } else {
+            0.0
+        };
+        lines.extend([
+            format!("Your last {AUDIT_DAYS} days ({} session logs, read on this computer only)", count(logs.log_files)),
+            format!("  Sessions / responses       {} / {}", count(logs.sessions), count(logs.responses)),
+            format!("  Cost at API list prices    {}", fmt_usd(logs.cost_usd)),
+            format!("  Prompt-cache hit rate      {}", fmt_pct(logs.cache_hit_ratio)),
+            format!(
+                "  Cache rebuilt after 60+ idle minutes  {} extra ({}, {} times)",
+                fmt_usd(logs.idle_extra_usd),
+                fmt_pct(share),
+                count(logs.idle_rewrites)
+            ),
+            "An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.".to_string(),
+        ]);
+    }
+    lines.extend(["", "Next: ctxra proxy", ""].map(String::from));
+    lines.join("\n")
+}
+
+fn cmd_audit(args: &[String], io: &CliIo) -> i32 {
+    let usage = format!(
+        "Usage: ctxra audit [options]
+
+Sums up the Claude Code sessions of the last {AUDIT_DAYS} days from the logs on this computer.
+Calls no API and prints totals only: no prompts, paths, or session ids.
+
+Options:
+  --json              Print the totals as JSON
+  --config <path>     Config file with your prices (default .ctxra/config.json)
+  -h, --help          Show this help\n"
+    );
+    let Some(cmd) = parse_cli::<AuditCmd>(args, &usage, io) else {
+        return 1;
+    };
+    if cmd.help {
+        io.out(&usage);
+        return 0;
+    }
+    let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
+        return 1;
+    };
+    let (claude, logs) = run_audit(&loaded.config, io);
+    if !cmd.json {
+        io.out(&format_audit(&claude, &logs));
+        return 0;
+    }
+    let mut report = json!({ "claude": claude, "days": AUDIT_DAYS });
+    if let (Some(report), Ok(Value::Object(totals))) =
+        (report.as_object_mut(), serde_json::to_value(&logs))
+    {
+        report.extend(totals);
+    }
+    io.out(&format!(
+        "{}\n",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    ));
     0
 }
 
@@ -1065,15 +1183,7 @@ fn open_handoff_store(
 }
 
 fn draft_from_session(io: &CliIo, session: &str) -> Result<(PathBuf, Map<String, Value>), String> {
-    let env = |name: &str| {
-        let value = match io.env.is_empty() {
-            true => std::env::var(name).ok(),
-            false => io.env.get(name).cloned(),
-        };
-        value.filter(|v| !v.is_empty()).map(PathBuf::from)
-    };
-    let config_dir =
-        env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| env("HOME").unwrap_or_default().join(".claude"));
+    let config_dir = claude_config_dir(&io.env);
     let unreadable = |error: std::io::Error| format!("Cannot read the session log: {error}\n");
     let path = find_claude_log(session, &config_dir, &io.cwd)
         .map_err(unreadable)?
@@ -1558,6 +1668,7 @@ pub async fn run_cli(argv: &[String], io: &CliIo) -> i32 {
             0
         }
         Some("init") => cmd_init(&argv[1..], io),
+        Some("audit") => cmd_audit(&argv[1..], io),
         Some("proxy") => cmd_proxy(&argv[1..], io).await,
         Some("metrics") => cmd_metrics(&argv[1..], io).await,
         Some("handoff") => cmd_handoff(&argv[1..], io).await,
@@ -1597,7 +1708,8 @@ mod tests {
         let err_c = err.clone();
         let io = CliIo {
             cwd: cwd.to_path_buf(),
-            env: HashMap::new(),
+            // Never the real home folder: init and audit read the session logs in it.
+            env: HashMap::from([("HOME".to_string(), cwd.display().to_string())]),
             now: Arc::new(move || now),
             stdout: Arc::new(move |text| out_c.lock().unwrap().push_str(text)),
             stderr: Arc::new(move |text| err_c.lock().unwrap().push_str(text)),
@@ -1626,7 +1738,18 @@ mod tests {
     }
 
     async fn cli(cwd: &Path, args: &[&str]) -> (i32, String, String) {
-        let (io, out, err) = io_for(cwd, 1_798_592_400_000);
+        cli_with_env(cwd, &[], args).await
+    }
+
+    async fn cli_with_env(
+        cwd: &Path,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> (i32, String, String) {
+        let (mut io, out, err) = io_for(cwd, 1_798_592_400_000);
+        for (name, value) in env {
+            io.env.insert(name.to_string(), value.to_string());
+        }
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let code = run_cli(&argv, &io).await;
         let out_text = out.lock().unwrap().clone();
@@ -2083,5 +2206,97 @@ mod tests {
         let (code, _, err) = cli(&dir, &["handoff", "auto", "--session", "empty.jsonl"]).await;
         assert_eq!(code, 1);
         assert!(err.contains("no user request to hand off"), "{err}");
+    }
+
+    const CLAUDE_HOME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/claude-home");
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_ends_with_a_four_line_summary_of_the_last_30_days() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("init-audit");
+        // A stand-in for the real client: tests must not depend on what is installed.
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"2.1.358 (Claude Code)\"\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [
+            ("PATH", dir.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", CLAUDE_HOME),
+        ];
+        let (code, out, _) = cli_with_env(&dir, &env, &["init"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            &out[out.find("Claude Code 2.1.358").unwrap()..],
+            "Claude Code 2.1.358 · not connected to Ctxra yet
+
+Your last 30 days (3 session logs, read on this computer only)
+  Sessions / responses       3 / 6
+  Cost at API list prices    $2.97
+  Prompt-cache hit rate      20.1%
+  Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
+An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
+
+Next: ctxra proxy
+"
+        );
+        for private in ["secret plan", "private", "\"s1\"", "work-a"] {
+            assert!(!out.contains(private), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_json_counts_each_response_once() {
+        let env = [("CLAUDE_CONFIG_DIR", CLAUDE_HOME)];
+        let dir = temp_dir("audit-json");
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit", "--json"]).await;
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["claude"],
+            json!({"found": false, "version": null, "baseUrl": "default"})
+        );
+        for (field, expected) in [
+            ("days", 30),
+            ("logFiles", 3),
+            ("sessions", 3),
+            ("responses", 6),
+            ("idleRewrites", 3),
+        ] {
+            assert_eq!(report[field], expected, "{field}");
+        }
+        let usd = |field: &str| format!("{:.4}", report[field].as_f64().unwrap());
+        assert_eq!(usd("costUsd"), "2.9662");
+        assert_eq!(usd("cacheHitRatio"), "0.2008");
+        assert_eq!(usd("idleExtraUsd"), "2.0400");
+    }
+
+    #[tokio::test]
+    async fn audit_explains_itself_without_logs_or_client() {
+        let (code, out, _) = cli(&temp_dir("audit-empty"), &["audit"]).await;
+        assert_eq!(code, 0);
+        assert!(out.contains("Claude Code was not found on PATH · not connected"));
+        assert!(out.contains("No Claude Code sessions from the last 30 days"));
+        assert!(out.contains("Next: ctxra proxy"));
+    }
+
+    #[tokio::test]
+    async fn audit_tells_where_claude_code_sends_its_requests() {
+        let url = |value: &str| json!({"env": {"ANTHROPIC_BASE_URL": value}}).to_string();
+        let shell = [("ANTHROPIC_BASE_URL", "https://gateway.example")];
+        let cases: [(String, &[(&str, &str)], &str); 6] = [
+            ("{}".to_string(), &[], "default"),
+            (url("http://localhost:8787/"), &[], "proxy"),
+            (url("https://gateway.example"), &[], "other"),
+            ("{}".to_string(), &shell, "other"),
+            (url("http://127.0.0.1:8787"), &shell, "proxy"),
+            ("{ broken".to_string(), &[], "unreadable"),
+        ];
+        for (settings, env, expected) in cases {
+            let dir = temp_dir("audit-url");
+            std::fs::create_dir(dir.join(".claude")).unwrap();
+            std::fs::write(dir.join(".claude/settings.json"), &settings).unwrap();
+            let (_, out, _) = cli_with_env(&dir, env, &["audit", "--json"]).await;
+            let report: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(report["claude"]["baseUrl"], expected, "{settings}");
+        }
     }
 }
