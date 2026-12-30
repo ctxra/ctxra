@@ -681,9 +681,30 @@ pub struct BudgetCheck {
     pub ratios: BudgetRatios,
 }
 
+/// Who sent a request, from the ids agents put in their request headers. Never derived from the prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Caller {
+    pub session_id: Option<String>,
+    /// Subagent id; `None` for the session's main agent.
+    pub agent_id: Option<String>,
+}
+
+/// An id as agents send it (a UUID or a short name). Anything else is dropped, so free text cannot reach the ledger.
+pub fn clean_id(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|id| (1..=128).contains(&id.len()))
+        .filter(|id| {
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:@-".contains(&b))
+        })
+        .map(str::to_string)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreflightResult {
+    pub caller: Caller,
     pub action: Action,
     pub reasons: Vec<DecisionReason>,
     pub features: RequestFeatures,
@@ -715,6 +736,10 @@ pub struct UsageRecord {
     pub day_key: String,
     pub month_key: String,
     pub model: String,
+    /// `None` when the client sent no session id.
+    pub session_id: Option<String>,
+    /// `None` for the session's main agent.
+    pub agent_id: Option<String>,
     pub outcome: RecordOutcome,
     pub action: Action,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -748,7 +773,7 @@ pub struct UsageRecord {
     pub prefix_hash: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUsage {
     pub requests: u64,
@@ -757,6 +782,29 @@ pub struct ModelUsage {
     #[serde(serialize_with = "ser_js_f64")]
     pub cost_usd: f64,
 }
+
+impl ModelUsage {
+    fn add(&mut self, record: &UsageRecord) {
+        self.requests += 1;
+        self.tokens += record.tokens;
+        self.cost_usd += record.cost_usd;
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsage {
+    #[serde(flatten)]
+    pub total: ModelUsage,
+    pub first_at: String,
+    pub last_at: String,
+    /// The same totals split by subagent id; `main` is the session's own agent.
+    pub agents: BTreeMap<String, ModelUsage>,
+}
+
+/// Session key for requests that carried no session id.
+pub const NO_SESSION: &str = "unattributed";
+pub const MAIN_AGENT: &str = "main";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -854,6 +902,9 @@ pub struct FinOpsSnapshot {
     pub loops: LoopsSnapshot,
     pub budget: SnapshotBudget,
     pub by_model: BTreeMap<String, ModelUsage>,
+    /// Adds up to the overall totals. Absent from older proxies.
+    #[serde(default)]
+    pub by_session: BTreeMap<String, SessionUsage>,
     pub pricing: PricingSnapshot,
 }
 
@@ -864,6 +915,7 @@ pub struct FinOpsSnapshot {
 #[derive(Clone)]
 struct LoopEntry {
     at: i64,
+    caller: Caller,
     request_hash: String,
     step_hash: Option<String>,
 }
@@ -941,6 +993,7 @@ struct EngineState {
     month: Bucket,
     totals: Totals,
     by_model: BTreeMap<String, ModelUsage>,
+    by_session: BTreeMap<String, SessionUsage>,
     loop_window: VecDeque<LoopEntry>,
     seen_prefixes: PrefixMap,
 }
@@ -1038,6 +1091,7 @@ impl FinOpsEngine {
             },
             totals: Totals::default(),
             by_model: BTreeMap::new(),
+            by_session: BTreeMap::new(),
             loop_window: VecDeque::new(),
             seen_prefixes: PrefixMap::default(),
         };
@@ -1061,12 +1115,17 @@ impl FinOpsEngine {
     /// projects usage against the budget caps, and returns allow / warn / block
     /// with human-readable reasons.
     pub fn preflight(&self, body: &Value) -> PreflightResult {
+        self.preflight_from(body, Caller::default())
+    }
+
+    /// `preflight` for a request whose sender is known.
+    pub fn preflight_from(&self, body: &Value, caller: Caller) -> PreflightResult {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap();
         self.roll_periods(&mut st, now);
 
         let features = extract_request_features(body, &self.config);
-        let loop_check = self.check_loop(&mut st, &features, now);
+        let loop_check = self.check_loop(&mut st, &features, &caller, now);
         let budget = self.evaluate_budget(
             &st,
             Some(Projection {
@@ -1112,6 +1171,7 @@ impl FinOpsEngine {
         };
 
         PreflightResult {
+            caller,
             action,
             reasons,
             features,
@@ -1121,7 +1181,13 @@ impl FinOpsEngine {
         }
     }
 
-    fn check_loop(&self, st: &mut EngineState, features: &RequestFeatures, now: i64) -> LoopCheck {
+    fn check_loop(
+        &self,
+        st: &mut EngineState,
+        features: &RequestFeatures,
+        caller: &Caller,
+        now: i64,
+    ) -> LoopCheck {
         let cfg = &self.config.loop_guard;
         let base = LoopCheck {
             action: Action::Allow,
@@ -1149,6 +1215,10 @@ impl FinOpsEngine {
         let mut request_matches: u64 = 0;
         let mut step_matches: u64 = 0;
         for entry in &st.loop_window {
+            // Parallel sessions and subagents often start with the same request; only one agent repeating itself is a loop.
+            if entry.caller != *caller {
+                continue;
+            }
             if entry.request_hash == features.request_hash {
                 request_matches += 1;
             }
@@ -1167,6 +1237,7 @@ impl FinOpsEngine {
 
         st.loop_window.push_back(LoopEntry {
             at: now,
+            caller: caller.clone(),
             request_hash: features.request_hash.clone(),
             step_hash: features.step_hash.clone(),
         });
@@ -1394,6 +1465,8 @@ impl FinOpsEngine {
             day_key: day_key_of(now),
             month_key: month_key_of(now),
             model: features.model.clone(),
+            session_id: decision.caller.session_id.clone(),
+            agent_id: decision.caller.agent_id.clone(),
             outcome: options.outcome,
             action: decision.action,
             http_status: options.http_status,
@@ -1480,17 +1553,26 @@ impl FinOpsEngine {
             st.month.requests += 1;
         }
 
-        let model = st
-            .by_model
+        st.by_model
             .entry(record.model.clone())
-            .or_insert(ModelUsage {
-                requests: 0,
-                tokens: 0.0,
-                cost_usd: 0.0,
+            .or_default()
+            .add(record);
+
+        let key = |id: &Option<String>, none: &str| id.as_deref().unwrap_or(none).to_string();
+        let session = st
+            .by_session
+            .entry(key(&record.session_id, NO_SESSION))
+            .or_insert_with(|| SessionUsage {
+                first_at: record.ts.clone(),
+                ..Default::default()
             });
-        model.requests += 1;
-        model.tokens += record.tokens;
-        model.cost_usd += record.cost_usd;
+        session.total.add(record);
+        session.last_at = record.ts.clone();
+        session
+            .agents
+            .entry(key(&record.agent_id, MAIN_AGENT))
+            .or_default()
+            .add(record);
     }
 
     fn append_ledger(&self, record: &UsageRecord) {
@@ -1661,6 +1743,7 @@ impl FinOpsEngine {
                 ratios: budget.ratios,
             },
             by_model,
+            by_session: st.by_session.clone(),
             pricing: PricingSnapshot {
                 note: PRICING_NOTE.to_string(),
                 models: self.config.prices.keys().cloned().collect(),
@@ -1730,6 +1813,8 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
         day_key,
         month_key,
         model,
+        session_id: clean_id(obj.get("sessionId").and_then(|v| v.as_str())),
+        agent_id: clean_id(obj.get("agentId").and_then(|v| v.as_str())),
         outcome,
         action,
         http_status,
@@ -2195,6 +2280,83 @@ mod tests {
             |cache_read| (compute_cost_usd(&price, 0, 1000, cache_read, 0) * 1e8).round() / 1e8;
         assert_eq!(cost(100_000), 0.0015);
         assert_eq!(cost(100_001), 0.00750005);
+    }
+
+    fn caller(session: &str, agent: Option<&str>) -> Caller {
+        Caller {
+            session_id: Some(session.to_string()),
+            agent_id: agent.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn sessions_and_subagents_add_up_to_the_totals_and_survive_a_reload() {
+        let dir = temp_dir("sessions");
+        let engine = engine_for(json!({}), None, Some(dir.clone()));
+        let callers = [
+            caller("s1", None),
+            caller("s1", Some("a1")),
+            caller("s1", Some("a1")),
+            caller("s2", None),
+            Caller::default(),
+        ];
+        for (i, from) in callers.into_iter().enumerate() {
+            let request = body(
+                json!([{"role": "user", "content": format!("secret prompt {}", i)}]),
+                json!({}),
+            );
+            engine.record(
+                &engine.preflight_from(&request, from),
+                RecordOptions {
+                    usage: Some(json!({"input_tokens": 100 * (i + 1), "output_tokens": 10})),
+                    outcome: RecordOutcome::Completed,
+                    ..Default::default()
+                },
+            );
+        }
+        let ledger = std::fs::read_to_string(dir.join(".ctxra/usage.jsonl")).unwrap();
+        assert!(!ledger.contains("secret prompt"));
+
+        for snap in [
+            engine.snapshot(),
+            engine_for(json!({}), None, Some(dir)).snapshot(),
+        ] {
+            let s1 = &snap.by_session["s1"];
+            assert_eq!((s1.total.requests, s1.total.tokens), (3, 630.0));
+            assert_eq!(s1.agents["main"].tokens, 110.0);
+            assert_eq!(s1.agents["a1"].requests, 2);
+            assert_eq!(snap.by_session["unattributed"].total.requests, 1);
+            let tokens: f64 = snap.by_session.values().map(|s| s.total.tokens).sum();
+            let cost: f64 = snap.by_session.values().map(|s| s.total.cost_usd).sum();
+            assert_eq!(tokens, snap.tokens.total);
+            assert!((cost - snap.cost_usd).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn clean_id_drops_anything_that_is_not_an_id() {
+        assert_eq!(
+            clean_id(Some("researcher@team-1")).as_deref(),
+            Some("researcher@team-1")
+        );
+        for bad in ["", "has spaces in it", "줄", "a\nb", &"x".repeat(129)] {
+            assert_eq!(clean_id(Some(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn loop_guard_counts_each_agent_on_its_own() {
+        let engine = engine_for(json!({}), None, None);
+        let same = body(
+            json!([{"role": "user", "content": "the same opening request"}]),
+            json!({}),
+        );
+        for i in 0..6 {
+            let from = caller("s1", Some(&format!("a{}", i)));
+            assert_eq!(engine.preflight_from(&same, from).action, Action::Allow);
+        }
+        let last = (0..5).map(|_| engine.preflight_from(&same, caller("s2", None)).action);
+        assert_eq!(last.last(), Some(Action::Block));
     }
 
     #[test]

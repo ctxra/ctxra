@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { defaultConfig, mergeConfig, type CtxraConfig } from '../src/core/config.js';
 import {
   FinOpsEngine,
+  cleanId,
   computeCostUsd,
   dayKeyOf,
   extractRequestFeatures,
@@ -298,6 +299,48 @@ test('computeCostUsd: long-context rates apply to the whole request above the th
     Number(computeCostUsd(price, { inputTokens: 0, outputTokens: 1000, cacheReadTokens, cacheCreationTokens: 0 }).toFixed(8));
   assert.equal(cost(100_000), 0.0015);
   assert.equal(cost(100_001), 0.00750005);
+});
+
+test('sessions and subagents add up to the totals and survive a reload', () => {
+  const dir = tempDir();
+  const engine = engineFor({}, { dataDir: dir });
+  const callers = [
+    { sessionId: 's1', agentId: null },
+    { sessionId: 's1', agentId: 'a1' },
+    { sessionId: 's1', agentId: 'a1' },
+    { sessionId: '__proto__', agentId: null },
+    { sessionId: null, agentId: null },
+  ];
+  callers.forEach((caller, i) => {
+    const decision = engine.preflight(body([{ role: 'user', content: `secret prompt ${i}` }]), caller);
+    engine.record(decision, { usage: { input_tokens: 100 * (i + 1), output_tokens: 10 }, outcome: 'completed' });
+  });
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, '.ctxra', 'usage.jsonl'), 'utf8'), /secret prompt/);
+
+  for (const snap of [engine.snapshot(), engineFor({}, { dataDir: dir }).snapshot()]) {
+    const s1 = snap.bySession.s1;
+    assert.deepEqual([s1?.requests, s1?.tokens], [3, 630]);
+    assert.equal(s1?.agents.main?.tokens, 110);
+    assert.equal(s1?.agents.a1?.requests, 2);
+    assert.equal(snap.bySession.unattributed?.requests, 1);
+    const sessions = Object.values(snap.bySession);
+    assert.equal(sessions.length, 3);
+    assert.equal(sessions.reduce((sum, s) => sum + s.tokens, 0), snap.tokens.total);
+    assert.ok(Math.abs(sessions.reduce((sum, s) => sum + s.costUsd, 0) - snap.costUsd) < 1e-9);
+  }
+});
+
+test('cleanId: drops anything that is not an id', () => {
+  assert.equal(cleanId('researcher@team-1'), 'researcher@team-1');
+  for (const bad of [undefined, '', 'has spaces in it', '줄', 'a\nb', 'x'.repeat(129)]) assert.equal(cleanId(bad), null);
+});
+
+test('loop guard: counts each agent on its own', () => {
+  const engine = engineFor();
+  const same = body([{ role: 'user', content: 'the same opening request' }]);
+  for (let i = 0; i < 6; i += 1) assert.equal(engine.preflight(same, { sessionId: 's1', agentId: `a${i}` }).action, 'allow');
+  const actions = [1, 2, 3, 4, 5].map(() => engine.preflight(same, { sessionId: 's2', agentId: null }).action);
+  assert.equal(actions[4], 'block');
 });
 
 test('preflight: loop guard can be disabled', () => {

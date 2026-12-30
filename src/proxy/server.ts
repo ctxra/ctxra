@@ -5,8 +5,10 @@ import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerR
 import { CTXRA_VERSION, type CtxraConfig } from '../core/config.js';
 import {
   FinOpsEngine,
+  cleanId,
   normalizeUsage,
   type Action,
+  type Caller,
   type FinOpsSnapshot,
   type NormalizedUsage,
   type PreflightResult,
@@ -540,6 +542,14 @@ function handleMetrics(res: ServerResponse, parsed: URL, ctx: HandlerContext): v
   );
 }
 
+/** Claude Code sends the first two headers; Codex sends `session-id`. */
+function callerOf(headers: IncomingHttpHeaders): Caller {
+  return {
+    sessionId: cleanId(headers['x-claude-code-session-id']) ?? cleanId(headers['session-id']),
+    agentId: cleanId(headers['x-claude-code-agent-id']),
+  };
+}
+
 async function handleMetered(
   req: IncomingMessage,
   res: ServerResponse,
@@ -566,7 +576,7 @@ async function handleMetered(
     return;
   }
 
-  const decision = ctx.engine.preflight(body);
+  const decision = ctx.engine.preflight(body, callerOf(req.headers));
 
   if (decision.action === 'block') {
     ctx.engine.record(decision, { outcome: 'blocked', httpStatus: 429 });

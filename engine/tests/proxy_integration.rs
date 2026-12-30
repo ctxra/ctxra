@@ -451,6 +451,42 @@ fn sse(payload: Value) -> String {
 }
 
 #[tokio::test]
+async fn session_and_agent_headers_split_the_spend_and_reach_upstream() {
+    let h = start_harness(json!({}), false, None).await;
+    let client = reqwest::Client::new();
+    let session = "x-claude-code-session-id";
+    for headers in [
+        vec![(session, "claude-1")],
+        vec![(session, "claude-1"), ("x-claude-code-agent-id", "agent-1")],
+        vec![("session-id", "codex-1")],
+        vec![("session-id", "not an id")],
+    ] {
+        let mut request = client
+            .post(format!("{}/v1/messages", h.proxy.url))
+            .header("content-type", "application/json")
+            .body(message_body("hello there").to_string());
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        request.send().await.unwrap().text().await.unwrap();
+    }
+
+    let by_session = metrics_json(&h.proxy.url).await["bySession"].clone();
+    let keys: Vec<&String> = by_session.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["claude-1", "codex-1", "unattributed"]);
+    assert_eq!(by_session["claude-1"]["requests"], 2);
+    assert_eq!(by_session["claude-1"]["agents"]["main"]["requests"], 1);
+    assert_eq!(by_session["claude-1"]["agents"]["agent-1"]["requests"], 1);
+    assert_eq!(
+        h.upstream.hits.lock().unwrap()[0].headers[session],
+        "claude-1"
+    );
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+#[tokio::test]
 async fn stream_without_usage_is_charged_from_an_estimate() {
     let h = start_harness(json!({}), true, None).await;
     let delta = sse(json!({"choices": [{"delta": {"content": "a".repeat(400)}}]}));
