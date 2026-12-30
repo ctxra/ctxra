@@ -141,6 +141,8 @@ The same logs and the same `--until` always give the same numbers. The script ca
 | Cache writes with the 1-hour TTL | 97.7% |
 | Cost of subagents | $0.46 (0.0%) |
 | Context written to the cache again after 60+ idle minutes | 59 times, $146.99 more than reading it (11.8%) |
+| Idle time before those rewrites | median 250 minutes |
+| Requests that came back after 50 to 60 idle minutes | 3 |
 | Tool results | 11,775 (26,047,761 characters of text) |
 | Identical tool results sent again in the same session | 0.05% |
 | Tool-result text beyond 8,000 characters per result | 26.6% of the text, about $29.27 (2.3%) |
@@ -148,10 +150,21 @@ The same logs and the same `--until` always give the same numbers. The script ca
 | Same call with the same result in a row: 3+ / 5+ times | 0 / 0 |
 | Price check against the cost Claude Code reported | 175 totals, $1,337.62 vs $1,337.62, largest difference 0.000% |
 
+| Simulated handoff at the 50 returns that cost $1+ extra | Cost | Against continuing |
+| --- | --- | --- |
+| Continue the old session (what happened) | $145.65 |  |
+| Handoff written by the model before the cache expired | $26.65 | saves at most $118.99 (9.5% of all cost) |
+| Handoff written without a model after coming back | $20.75 | saves at most $124.90 (10.0% of all cost) |
+| Handoff written by the model after coming back | $168.63 | loses $22.99 |
+
+Assumed: a 2,000-token packet and a new session that starts with 44,307 tokens (the median in these logs). Files the new session reads again are not counted.
+
 ### What it shows
 
 - **Prompt caching already works well** (97.9% hits). Sending the same tool result twice is rare (0.05%), so removing duplicates would save almost nothing here.
 - **The largest avoidable cost is coming back late.** Continuing a session after more than an hour of idle time writes the whole context to the cache again: 11.8% of the spend, in 59 moments.
+- **A warning just before the cache expires would rarely be seen.** Only 3 requests came after 50 to 60 idle minutes; people came back after a median of 250 minutes.
+- **After the cache is gone, asking the model for a handoff costs more than continuing,** because that request writes the old context again first. The packet has to be made without a model.
 - **Trimming tool results over 8,000 characters could save at most about 2.3%**, before counting any harm to the agent's work.
 - **No tool-call loop appeared in these logs,** so the loop guard would not have saved anything here.
 
@@ -161,6 +174,7 @@ The same logs and the same `--until` always give the same numbers. The script ca
 - **Costs are API list prices** of 2026-12-30, not an invoice. A subscription is billed differently.
 - **The price check** recomputes the per-model totals that Claude Code stores in its logs. Those totals cover a different set of requests than the tables above, so only the prices are compared, not the sums. Models with a long-context price are left out, because a total does not show which requests were over the limit.
 - **The idle cost** is the price of writing the old context again minus the price of reading it from the cache. It is an upper limit: avoiding it by compacting or handing off has a cost of its own.
+- **The handoff simulation is not a measured saving.** No session was really handed off. If the new session spends more than about $2.50 on average ($124.90 / 50) to read files and find its way again, nothing is saved.
 - **The cost of long tool results is an estimate.** Text is converted to tokens with Ctxra's approximation (about 4 ASCII characters or 1 other character per token), written to the cache once and read by every later response until the next compaction.
 - Logs that Claude Code has already deleted are missing.
 

@@ -12,15 +12,15 @@ function run(folder: string, ...args: string[]): string {
 }
 
 /** A small made-up session log, shaped like the ones Claude Code writes. */
-function writeLogs(): string {
+function writeLogs(scale = 1): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-bench-'));
   const at = (minute: number): string => new Date(Date.parse('2026-12-01T00:00:00Z') + minute * 60_000).toISOString();
   const usage = (read: number, write: number, output: number) => ({
     input_tokens: 0,
     output_tokens: output,
-    cache_read_input_tokens: read,
-    cache_creation_input_tokens: write,
-    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: write },
+    cache_read_input_tokens: read * scale,
+    cache_creation_input_tokens: write * scale,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: write * scale },
   });
   const response = (id: string, minute: number, u: unknown, content: unknown[] = []) => ({
     type: 'assistant',
@@ -95,6 +95,20 @@ test('bench: --until leaves later responses out', () => {
   const report = JSON.parse(run(writeLogs(), '--json', '--until', '2026-12-01T01:00:00Z'));
   assert.equal(report.conditions.responses, 3);
   assert.equal(report.idleRewrites.times, 0);
+});
+
+test('bench: the handoff simulation counts only returns that cost $1 or more extra', () => {
+  assert.equal(JSON.parse(run(writeLogs(), '--json')).handoffSimulation.times, 0); // $0.858 extra
+
+  const h = JSON.parse(run(writeLogs(10), '--json')).handoffSimulation;
+  const usd = (value: number): number => Number(value.toFixed(6));
+  assert.equal(h.times, 1);
+  assert.equal(h.freshSessionTokens, 1_000_000);
+  assert.equal(usd(h.keepGoingUsd), 8.8); // 1.1M tokens written again at $8
+  assert.equal(usd(h.withoutModelAfterExpiry.costUsd), 8.016); // 1,002,000 tokens written once
+  assert.equal(usd(h.withoutModelAfterExpiry.savesAtMostUsd), 0.784);
+  assert.equal(usd(h.byModelBeforeExpiry.costUsd), 8.276); // plus one cached read and 2,000 output tokens
+  assert.equal(usd(h.byModelAfterExpiry.savesAtMostUsd), -8.056); // the rewrite is paid before the packet exists
 });
 
 const REPLAY = path.resolve('benchmarks', 'run_replay.py');
