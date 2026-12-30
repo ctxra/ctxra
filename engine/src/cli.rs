@@ -1,5 +1,12 @@
-//! `clap`-based CLI: `init`, `proxy`, `metrics`, `handoff create|show|list|validate`.
+//! `clap`-based CLI: `init`, `proxy`, `metrics`, `handoff create|auto|show|list|validate`.
 
+use crate::claude_audit::{
+    audit_claude_logs, claude_config_dir, detect_claude, suggest_caps, BaseUrlState, Caps,
+    ClaudeInstall, LogAudit, AUDIT_DAYS,
+};
+use crate::claude_connect::{connect_claude, disconnect_claude, local_proxy_url, Undo};
+use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
+use crate::config::SecretGuardMode;
 use crate::config::{
     default_config, default_config_path, load_config, CtxraConfig, LoadConfigOptions, LoadedConfig,
     CTXRA_VERSION,
@@ -15,7 +22,7 @@ use crate::proxy::{
     ProxyOptions,
 };
 use crate::secret_guard::{create_secret_guard, redact_deep};
-use crate::util::{fmt_pct, fmt_tokens, fmt_usd, now_ms};
+use crate::util::{fmt_pct, fmt_tokens, fmt_usd, group_thousands, now_ms};
 use clap::Parser;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -72,6 +79,8 @@ USAGE
 COMMANDS
   init       Create .ctxra/config.json with default budgets, loop guard, and pricing
   proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
+  audit      Sum up what your Claude Code sessions cost in the last 30 days
+  connect    Send Claude Code through the proxy (disconnect undoes it)
   metrics    Show spend, prompt-cache rate, loop stats, and budget status
   handoff    Create and inspect ~2,000-token handoff packets between agents
 
@@ -85,7 +94,7 @@ Run `ctxra <command> --help` for command-specific options.\n"
 
 pub fn handoff_help() -> String {
     format!(
-        "Usage: ctxra handoff <create|show|list|validate> [options]
+        "Usage: ctxra handoff <create|auto|show|list|validate> [options]
 
 Create a ~2,000-token handoff packet so the next agent (Claude Code → Cursor → Codex)
 starts with the goal, decisions, failed attempts, and next steps instead of re-reading
@@ -98,6 +107,10 @@ the whole session.
 
   ctxra handoff create --goal \"Ship the proxy\" [--from codex --to claude-code]
       Quick packet with only a goal.
+
+  ctxra handoff auto [--session latest]
+      Draft a packet from a Claude Code session log on this computer, without calling a model.
+      Takes latest (this folder), a session id from `ctxra metrics`, or a .jsonl file.
 
   ctxra handoff show [id] [--format md|json] [--out <file>]
       Print a saved packet (default: the latest).
@@ -151,13 +164,22 @@ Options:
         .to_string()
 }
 
-fn handoff_create_usage() -> String {
-    format!(
+fn handoff_create_usage(auto: bool) -> String {
+    let head = if auto {
+        "Usage: ctxra handoff auto [--session <id>] [options]
+
+Options:
+  --session <id>       Claude Code session log: latest (default), a session id, or a .jsonl file
+  --goal <text>        Replace the goal taken from the log"
+    } else {
         "Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
 
 Options:
   --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)
-  --goal <text>        Quick goal without an input file
+  --goal <text>        Quick goal without an input file"
+    };
+    format!(
+        "{head}
   --from <agent>       Sending agent (default: claude-code, or \"from\" in the input)
   --to <agent>         Receiving agent
   --project <name>     Project label
@@ -231,6 +253,49 @@ struct ProxyCmd {
 
 #[derive(Parser, Debug)]
 #[command(
+    name = "ctxra audit",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct AuditCmd {
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    apply_caps: bool,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ctxra connect",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct ConnectCmd {
+    targets: Vec<String>,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ctxra disconnect",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct DisconnectCmd {
+    targets: Vec<String>,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+}
+
+#[derive(Parser, Debug)]
+#[command(
     name = "ctxra metrics",
     disable_help_flag = true,
     disable_version_flag = true
@@ -261,6 +326,25 @@ struct MetricsCmd {
 struct HandoffCreateCmd {
     #[arg(long)]
     file: Option<String>,
+    #[command(flatten)]
+    packet: HandoffPacketArgs,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ctxra handoff auto",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct HandoffAutoCmd {
+    #[arg(long)]
+    session: Option<String>,
+    #[command(flatten)]
+    packet: HandoffPacketArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct HandoffPacketArgs {
     #[arg(long)]
     goal: Option<String>,
     #[arg(long)]
@@ -464,7 +548,8 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
             "  1. Start the proxy".to_string(),
             "       ctxra proxy".to_string(),
             "  2. Point your agents at it".to_string(),
-            "       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787".to_string(),
+            "       ctxra connect claude                              # Claude Code; undo with: ctxra disconnect claude".to_string(),
+            "       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787   # other Anthropic clients".to_string(),
             "       export OPENAI_BASE_URL=http://127.0.0.1:8787/v1   # with --upstream https://api.openai.com".to_string(),
             "  3. Watch spend, prompt-cache hit rate, and loop alerts".to_string(),
             "       ctxra metrics".to_string(),
@@ -474,6 +559,339 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
         ]
         .join("\n"),
     );
+    let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
+        return 1;
+    };
+    let (claude, logs) = run_audit(&loaded.config, io);
+    io.out(&format!(
+        "\n{}",
+        format_audit(&loaded.config, &claude, &logs)
+    ));
+    0
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                    audit                                   */
+/* -------------------------------------------------------------------------- */
+
+fn run_audit(config: &CtxraConfig, io: &CliIo) -> (ClaudeInstall, LogAudit) {
+    let (host, port) = (&config.proxy.host, config.proxy.port);
+    let proxy_url = local_proxy_url(host, port).unwrap_or(format!("http://{host}:{port}"));
+    (
+        detect_claude(&io.env, &proxy_url),
+        audit_claude_logs(config, &claude_config_dir(&io.env), (io.now)()),
+    )
+}
+
+fn format_caps(caps: &Caps) -> String {
+    format!(
+        "day {} or {} tokens · month {} or {} tokens",
+        fmt_usd(caps.daily_usd),
+        fmt_tokens(caps.daily_tokens),
+        fmt_usd(caps.monthly_usd),
+        fmt_tokens(caps.monthly_tokens)
+    )
+}
+
+/// Empty when the last 30 days fit the caps.
+fn cap_warning(config: &CtxraConfig, logs: &LogAudit) -> Vec<String> {
+    let caps = Caps::of(config);
+    let Some(suggested) = suggest_caps(&caps, logs) else {
+        return Vec::new();
+    };
+    let mut lines = vec![
+        "Warning: the proxy stops requests above a cap".to_string(),
+        format!("  Your caps        {}", format_caps(&caps)),
+    ];
+    if logs.days_over_cap > 0 {
+        lines.push(format!(
+            "  You were above the daily cap on {} of {} days.",
+            logs.days_over_cap, logs.active_days
+        ));
+    }
+    let tokens = logs.capped_tokens as f64;
+    if logs.cost_usd > caps.monthly_usd || tokens > caps.monthly_tokens {
+        lines.push(format!(
+            "  Your last {AUDIT_DAYS} days ({}, {} tokens) are above the monthly cap.",
+            fmt_usd(logs.cost_usd),
+            fmt_tokens(tokens)
+        ));
+    }
+    lines.extend([
+        format!("  Suggested caps   {}", format_caps(&suggested)),
+        "  To use them: ctxra audit --apply-caps".to_string(),
+        String::new(),
+    ]);
+    lines
+}
+
+/// Whole numbers without a decimal point, as the config file has them.
+fn cap_number(cap: f64) -> Value {
+    if cap.fract() == 0.0 && cap < 9e15 {
+        json!(cap as u64)
+    } else {
+        json!(cap)
+    }
+}
+
+/// Raises the caps in the config file and leaves everything else in it alone.
+fn apply_caps(loaded: &LoadedConfig, logs: &LogAudit, io: &CliIo) -> i32 {
+    let caps = Caps::of(&loaded.config);
+    let path = &loaded.config_path;
+    let Some(suggested) = suggest_caps(&caps, logs) else {
+        io.out(&format!(
+            "Your last {AUDIT_DAYS} days fit your caps. Nothing was changed.\n"
+        ));
+        return 0;
+    };
+    if !loaded.file_exists {
+        io.err(&format!(
+            "There is no config file at {}. Run \"ctxra init\" first.\n",
+            path.display()
+        ));
+        return 1;
+    }
+    let write = || -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut file: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for ((key, cap), (_, before)) in suggested.entries().into_iter().zip(caps.entries()) {
+            if cap != before {
+                file["budgets"][key] = cap_number(cap);
+            }
+        }
+        let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        std::fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
+    };
+    if let Err(error) = write() {
+        io.err(&format!("Could not write {}: {error}\n", path.display()));
+        return 1;
+    }
+    io.out(&format!(
+        "Changed the caps in {}\n  before  {}\n  now     {}\nRestart the proxy if it is running.\n",
+        display_path(&io.cwd, path),
+        format_caps(&caps),
+        format_caps(&suggested)
+    ));
+    0
+}
+
+fn format_audit(config: &CtxraConfig, claude: &ClaudeInstall, logs: &LogAudit) -> String {
+    let count = |n: usize| group_thousands(n as i64);
+    let name = if claude.found {
+        let version = claude.version.as_deref().unwrap_or("(unknown version)");
+        format!("Claude Code {version}")
+    } else {
+        "Claude Code was not found on PATH".to_string()
+    };
+    let base_url = match claude.base_url {
+        BaseUrlState::Default => "not connected to Ctxra yet",
+        BaseUrlState::Proxy => "connected to Ctxra",
+        BaseUrlState::Other => "ANTHROPIC_BASE_URL already points to another address",
+        BaseUrlState::Unreadable => "settings.json could not be read",
+    };
+    let mut lines = vec![format!("{name} · {base_url}"), String::new()];
+    if logs.responses == 0 {
+        lines.push(format!("No Claude Code sessions from the last {AUDIT_DAYS} days on this computer, so there is nothing to sum up yet."));
+    } else {
+        let share = if logs.cost_usd > 0.0 {
+            logs.idle_extra_usd / logs.cost_usd
+        } else {
+            0.0
+        };
+        lines.extend([
+            format!("Your last {AUDIT_DAYS} days ({} session logs, read on this computer only)", count(logs.log_files)),
+            format!("  Sessions / responses       {} / {}", count(logs.sessions), count(logs.responses)),
+            format!("  Cost at API list prices    {}", fmt_usd(logs.cost_usd)),
+            format!("  Prompt-cache hit rate      {}", fmt_pct(logs.cache_hit_ratio)),
+            format!(
+                "  Cache rebuilt after 60+ idle minutes  {} extra ({}, {} times)",
+                fmt_usd(logs.idle_extra_usd),
+                fmt_pct(share),
+                count(logs.idle_rewrites)
+            ),
+            "An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.".to_string(),
+        ]);
+    }
+    let next = if claude.found && claude.base_url == BaseUrlState::Default {
+        "Next: ctxra connect claude"
+    } else {
+        "Next: ctxra proxy"
+    };
+    lines.push(String::new());
+    lines.extend(cap_warning(config, logs));
+    lines.extend([next, ""].map(String::from));
+    lines.join("\n")
+}
+
+fn cmd_audit(args: &[String], io: &CliIo) -> i32 {
+    let usage = format!(
+        "Usage: ctxra audit [options]
+
+Sums up the Claude Code sessions of the last {AUDIT_DAYS} days from the logs on this computer.
+Calls no API and prints totals only: no prompts, paths, or session ids.
+
+Options:
+  --json              Print the totals as JSON
+  --apply-caps        Raise the caps that these days were above to the suggested ones
+  --config <path>     Config file with your prices and caps (default .ctxra/config.json)
+  -h, --help          Show this help\n"
+    );
+    let Some(cmd) = parse_cli::<AuditCmd>(args, &usage, io) else {
+        return 1;
+    };
+    if cmd.help {
+        io.out(&usage);
+        return 0;
+    }
+    let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
+        return 1;
+    };
+    let (claude, logs) = run_audit(&loaded.config, io);
+    if cmd.apply_caps {
+        return apply_caps(&loaded, &logs, io);
+    }
+    if !cmd.json {
+        io.out(&format_audit(&loaded.config, &claude, &logs));
+        return 0;
+    }
+    let mut report = json!({ "claude": claude, "days": AUDIT_DAYS });
+    if let (Some(report), Ok(Value::Object(totals))) =
+        (report.as_object_mut(), serde_json::to_value(&logs))
+    {
+        report.extend(totals);
+        let suggested = suggest_caps(&Caps::of(&loaded.config), &logs).map(|caps| {
+            let caps = caps
+                .entries()
+                .map(|(key, cap)| (key.to_string(), cap_number(cap)));
+            Value::Object(caps.into_iter().collect())
+        });
+        report.insert("suggestedCaps".to_string(), json!(suggested));
+    }
+    io.out(&format!(
+        "{}\n",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    ));
+    0
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            connect / disconnect                            */
+/* -------------------------------------------------------------------------- */
+
+const CONNECT_USAGE: &str = "Usage: ctxra connect claude [options]
+
+Adds the proxy address and one hook to the Claude Code user settings, after a backup. The hook stops a
+prompt with a message when the proxy is off; without it Claude Code would hang.
+Undo with: ctxra disconnect claude
+
+Options:
+  --config <path>     Config file with the proxy port (default .ctxra/config.json)
+  -h, --help          Show this help
+";
+
+fn cmd_connect(args: &[String], io: &CliIo) -> i32 {
+    let Some(cmd) = parse_cli::<ConnectCmd>(args, CONNECT_USAGE, io) else {
+        return 1;
+    };
+    if cmd.help {
+        io.out(CONNECT_USAGE);
+        return 0;
+    }
+    if cmd.targets != ["claude"] {
+        io.err(CONNECT_USAGE);
+        return 1;
+    }
+    let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
+        return 1;
+    };
+    let config = &loaded.config;
+    let Some(url) = local_proxy_url(&config.proxy.host, config.proxy.port) else {
+        io.err("Nothing was changed. proxy.host is not an address of this computer (127.0.0.1 or localhost).\n");
+        return 1;
+    };
+    let config_dir = claude_config_dir(&io.env);
+    let now = (io.now)();
+    let mut lines = cap_warning(config, &audit_claude_logs(config, &config_dir, now));
+    let connected = match connect_claude(&config_dir, &url, &io.env, now) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            io.err(&format!("Nothing was changed. {reason}\n"));
+            return 1;
+        }
+    };
+    if !connected.changed {
+        io.out(&format!(
+            "Claude Code is already connected to {url}. Nothing was changed.\n"
+        ));
+        return 0;
+    }
+    let backup = match &connected.backup {
+        Some(backup) => backup.display().to_string(),
+        None => "none, there was no settings file".to_string(),
+    };
+    lines.extend([
+        format!("Connected Claude Code to {url}"),
+        String::new(),
+        format!("Changed {}", connected.file.display()),
+        format!("  + env.ANTHROPIC_BASE_URL = {url}"),
+        "  + a UserPromptSubmit hook that stops with a message when the proxy is off".to_string(),
+        format!("Backup: {backup}"),
+        String::new(),
+        "Claude Code turns Remote Control off while it uses another address.".to_string(),
+        String::new(),
+        "Next: ctxra proxy (keep it running), then start a new Claude Code session".to_string(),
+        "Undo: ctxra disconnect claude".to_string(),
+        String::new(),
+    ]);
+    io.out(&lines.join("\n"));
+    0
+}
+
+const DISCONNECT_USAGE: &str = "Usage: ctxra disconnect claude
+
+Puts the Claude Code user settings back as they were before \"ctxra connect claude\". If you changed them
+since, only the proxy address and the hook are removed.
+
+Options:
+  -h, --help          Show this help
+";
+
+fn cmd_disconnect(args: &[String], io: &CliIo) -> i32 {
+    let Some(cmd) = parse_cli::<DisconnectCmd>(args, DISCONNECT_USAGE, io) else {
+        return 1;
+    };
+    if cmd.help {
+        io.out(DISCONNECT_USAGE);
+        return 0;
+    }
+    if cmd.targets != ["claude"] {
+        io.err(DISCONNECT_USAGE);
+        return 1;
+    }
+    let done = match disconnect_claude(&claude_config_dir(&io.env)) {
+        Ok(done) => done,
+        Err(reason) => {
+            io.err(&format!("Nothing was changed. {reason}\n"));
+            return 1;
+        }
+    };
+    let file = done.file.display();
+    io.out(&match done.result {
+        Undo::NotConnected => {
+            "Claude Code is not connected to Ctxra. Nothing was changed.\n".to_string()
+        }
+        Undo::Restored => format!("Disconnected. {file} is back to what it was.\n"),
+        Undo::Removed => format!("Disconnected. {file} changed after connecting, so only the proxy address and the hook were removed.\n"),
+    });
+    if let Some(backup) = done.backup {
+        io.out(&format!(
+            "The copy from before connecting is still there: {}\n",
+            backup.display()
+        ));
+    }
+    if done.result != Undo::NotConnected {
+        io.out("Restart open Claude Code sessions.\n");
+    }
     0
 }
 
@@ -625,6 +1043,13 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
     } else {
         "  idle guard  disabled".to_string()
     };
+    let secret_line = match config.secret_guard.mode {
+        SecretGuardMode::Off => "  secrets     not checked".to_string(),
+        mode => format!(
+            "  secrets     {} when a request contains a credential",
+            mode.as_str()
+        ),
+    };
     io.out(
         &[
             format!("ctxra proxy v{CTXRA_VERSION}"),
@@ -641,6 +1066,7 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
             ),
             loop_line,
             idle_line,
+            secret_line,
             String::new(),
             "Point your agent at the proxy:".to_string(),
             format!("  export ANTHROPIC_BASE_URL={}", running.url),
@@ -784,7 +1210,7 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
         }
         if !idle.sessions.is_empty() {
             lines.push(
-                "    → start a new session from a handoff packet instead: ctxra handoff create"
+                "    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>"
                     .to_string(),
             );
         }
@@ -993,7 +1419,8 @@ async fn cmd_handoff(args: &[String], io: &CliIo) -> i32 {
             io.out(&handoff_help());
             0
         }
-        Some("create") => cmd_handoff_create(&args[1..], io),
+        Some("create") => cmd_handoff_create(&args[1..], io, false),
+        Some("auto") => cmd_handoff_create(&args[1..], io, true),
         Some("show") => cmd_handoff_show(&args[1..], io),
         Some("list") => cmd_handoff_list(&args[1..], io),
         Some("validate") => cmd_handoff_validate(&args[1..], io),
@@ -1021,9 +1448,35 @@ fn open_handoff_store(
     Some(HandoffStore::new(data_dir.join("handoffs.jsonl")))
 }
 
-fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
-    let usage = handoff_create_usage();
-    let Some(cmd) = parse_cli::<HandoffCreateCmd>(args, &usage, io) else {
+fn draft_from_session(io: &CliIo, session: &str) -> Result<(PathBuf, Map<String, Value>), String> {
+    let config_dir = claude_config_dir(&io.env);
+    let unreadable = |error: std::io::Error| format!("Cannot read the session log: {error}\n");
+    let path = find_claude_log(session, &config_dir, &io.cwd)
+        .map_err(unreadable)?
+        .ok_or_else(|| {
+            format!(
+                "No Claude Code session log for \"{session}\" (looked in {}).\n",
+                config_dir.display()
+            )
+        })?;
+    let log = std::fs::read(&path).map_err(unreadable)?;
+    let draft = read_claude_log(&String::from_utf8_lossy(&log))
+        .ok_or_else(|| format!("{} has no user request to hand off.\n", path.display()))?;
+    Ok((path, draft))
+}
+
+/// `handoff create`, or `handoff auto` when the input is a session log.
+fn cmd_handoff_create(args: &[String], io: &CliIo, auto: bool) -> i32 {
+    let usage = handoff_create_usage(auto);
+    let parsed = if auto {
+        parse_cli::<HandoffAutoCmd>(args, &usage, io).map(|cmd| {
+            let session = cmd.session.unwrap_or_else(|| "latest".to_string());
+            (None, Some(session), cmd.packet)
+        })
+    } else {
+        parse_cli::<HandoffCreateCmd>(args, &usage, io).map(|cmd| (cmd.file, None, cmd.packet))
+    };
+    let Some((file, session, cmd)) = parsed else {
         return 1;
     };
     if cmd.help {
@@ -1047,7 +1500,7 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
         return 1;
     }
 
-    if cmd.file.is_none() && cmd.goal.is_none() {
+    if file.is_none() && cmd.goal.is_none() && session.is_none() {
         io.err(&format!(
             "Provide --file <handoff.json> or --goal <text>.\n\n{}",
             usage
@@ -1056,7 +1509,7 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
     }
 
     let mut input_record: Map<String, Value> = Map::new();
-    if let Some(file_flag) = &cmd.file {
+    if let Some(file_flag) = &file {
         let file_path = resolve_path(&io.cwd, file_flag);
         let raw = match std::fs::read_to_string(&file_path) {
             Ok(r) => r,
@@ -1076,6 +1529,20 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
             Value::Object(map) => input_record = map,
             _ => {
                 io.err(&format!("{} must contain a JSON object\n", file_flag));
+                return 1;
+            }
+        }
+    }
+
+    let mut log_path: Option<PathBuf> = None;
+    if let Some(session) = &session {
+        match draft_from_session(io, session) {
+            Ok((path, draft)) => {
+                log_path = Some(path);
+                input_record = draft;
+            }
+            Err(message) => {
+                io.err(&message);
                 return 1;
             }
         }
@@ -1125,6 +1592,10 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
                 ids.join(", ")
             );
         }
+    }
+
+    if log_path.is_some() {
+        input_value = fit_session_draft(&input_value);
     }
 
     let packet = match create_handoff_packet_with_options(
@@ -1184,6 +1655,15 @@ fn cmd_handoff_create(args: &[String], io: &CliIo) -> i32 {
         return 1;
     }
 
+    if let Some(path) = &log_path {
+        io.err(&format!(
+            "drafted from {} without calling a model\n",
+            display_path(&io.cwd, path)
+        ));
+        io.err(
+            "note: decisions are not in the log; add them yourself before you paste the packet\n",
+        );
+    }
     if !findings_summary.is_empty() {
         io.err(&findings_summary);
     }
@@ -1454,6 +1934,9 @@ pub async fn run_cli(argv: &[String], io: &CliIo) -> i32 {
             0
         }
         Some("init") => cmd_init(&argv[1..], io),
+        Some("audit") => cmd_audit(&argv[1..], io),
+        Some("connect") => cmd_connect(&argv[1..], io),
+        Some("disconnect") => cmd_disconnect(&argv[1..], io),
         Some("proxy") => cmd_proxy(&argv[1..], io).await,
         Some("metrics") => cmd_metrics(&argv[1..], io).await,
         Some("handoff") => cmd_handoff(&argv[1..], io).await,
@@ -1493,7 +1976,8 @@ mod tests {
         let err_c = err.clone();
         let io = CliIo {
             cwd: cwd.to_path_buf(),
-            env: HashMap::new(),
+            // Never the real home folder: init and audit read the session logs in it.
+            env: HashMap::from([("HOME".to_string(), cwd.display().to_string())]),
             now: Arc::new(move || now),
             stdout: Arc::new(move |text| out_c.lock().unwrap().push_str(text)),
             stderr: Arc::new(move |text| err_c.lock().unwrap().push_str(text)),
@@ -1522,7 +2006,18 @@ mod tests {
     }
 
     async fn cli(cwd: &Path, args: &[&str]) -> (i32, String, String) {
-        let (io, out, err) = io_for(cwd, 1_798_592_400_000);
+        cli_with_env(cwd, &[], args).await
+    }
+
+    async fn cli_with_env(
+        cwd: &Path,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> (i32, String, String) {
+        let (mut io, out, err) = io_for(cwd, 1_798_592_400_000);
+        for (name, value) in env {
+            io.env.insert(name.to_string(), value.to_string());
+        }
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let code = run_cli(&argv, &io).await;
         let out_text = out.lock().unwrap().clone();
@@ -1845,5 +2340,446 @@ mod tests {
         let (code, _, err) = cli(&dir, &["proxy", "--port", "abc"]).await;
         assert_eq!(code, 1);
         assert!(err.contains("--port must be a number"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handoff_auto_drafts_from_a_log() {
+        let dir = temp_dir("session");
+        let log = include_str!("../../tests/fixtures/claude-session.jsonl");
+        std::fs::write(dir.join("log.jsonl"), log).unwrap();
+        let args = [
+            "handoff",
+            "auto",
+            "--session",
+            "log.jsonl",
+            "--format",
+            "json",
+        ];
+        let (code, out, err) = cli(&dir, &args).await;
+        assert_eq!(code, 0, "{err}");
+        let packet: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(packet["goal"], "Refund endpoint");
+        assert_eq!(packet["project"], "shop");
+        assert_eq!(
+            packet["touchedFiles"],
+            json!([
+                { "path": "/etc/shop.conf", "change": "edited once" },
+                { "path": "src/refund.ts", "change": "written, edited 2 times" },
+                { "path": "src/routes.ts", "change": "edited once" },
+            ])
+        );
+        assert_eq!(
+            packet["failedAttempts"],
+            json!([
+                { "attempt": "Bash: npm run e2e", "error": "Exit code 1 connection refused" },
+                { "attempt": "Edit: /work/shop/src/never.ts", "error": "String to replace not found in file." },
+            ])
+        );
+        assert_eq!(
+            packet["nextSteps"],
+            json!([
+                { "step": "Continue from the last request: 환불 한도를 10만원으로 넣어 줘" },
+                { "step": "The last session stopped here, in its own words: 한도 검사를 넣었습니다. e2e는 아직 실패합니다." },
+                { "step": "Commands that worked last, latest first: `npm test`" },
+                { "step": "Check `git status` first: files changed by shell commands are not listed here." },
+            ])
+        );
+        assert!(
+            err.contains("drafted from log.jsonl without calling a model"),
+            "{err}"
+        );
+        assert!(err.contains("decisions are not in the log"), "{err}");
+
+        let (_, out, _) = cli(&dir, &[&args[..], &["--goal", "Ship refunds"]].concat()).await;
+        let packet: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(packet["goal"], "Ship refunds");
+    }
+
+    #[tokio::test]
+    async fn handoff_auto_fits_and_masks_before_cutting() {
+        let dir = temp_dir("session-long");
+        // The 1,200-character cut lands inside the key.
+        let secret = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(8));
+        let text = format!("{}{} {}", "x ".repeat(590), secret, "긴 요청 ".repeat(4000));
+        let row = json!({ "type": "user", "cwd": "/work/shop", "message": { "role": "user", "content": text } });
+        std::fs::write(dir.join("long.jsonl"), row.to_string()).unwrap();
+        let args = [
+            "handoff",
+            "auto",
+            "--session",
+            "long.jsonl",
+            "--format",
+            "json",
+        ];
+        let (code, out, err) = cli(&dir, &args).await;
+        assert_eq!(code, 0, "{err}");
+        let packet: Value = serde_json::from_str(&out).unwrap();
+        assert!(packet["tokenBudget"]["remaining"].as_i64().unwrap() >= 0);
+        assert!(!out.contains("sk-ant-api03"));
+        let stored = std::fs::read_to_string(dir.join(".ctxra").join("handoffs.jsonl")).unwrap();
+        assert!(!stored.contains("sk-ant-api03"));
+    }
+
+    #[tokio::test]
+    async fn handoff_auto_masks_env_lines_anywhere() {
+        let dir = temp_dir("session-env");
+        let lines = "Use this file:\nPORT=1\nDB_PASSWORD=abc12345\n     3\tADMIN_TOKEN=zyx98765";
+        let row = json!({ "type": "user", "cwd": "/work/shop", "message": { "role": "user", "content": lines } });
+        std::fs::write(dir.join("env.jsonl"), row.to_string()).unwrap();
+        let (code, out, err) = cli(&dir, &["handoff", "auto", "--session", "env.jsonl"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("masked"), "{err}");
+        assert!(
+            !out.contains("abc12345") && !out.contains("zyx98765"),
+            "{out}"
+        );
+        assert!(out.contains("PORT=1"), "{out}");
+    }
+
+    #[test]
+    fn find_claude_log_by_folder_or_id() {
+        let config = temp_dir("claude-config");
+        let project = config.join("projects").join("-work-my-shop");
+        std::fs::create_dir_all(&project).unwrap();
+        for (name, at) in [("new-1.jsonl", 2000), ("old-1.jsonl", 1000)] {
+            let file = std::fs::File::create(project.join(name)).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at))
+                .unwrap();
+        }
+        let find =
+            |session: &str, cwd: &str| find_claude_log(session, &config, Path::new(cwd)).unwrap();
+        assert_eq!(
+            find("latest", "/work/my_shop"),
+            Some(project.join("new-1.jsonl"))
+        );
+        assert_eq!(find("latest", "/work/other"), None);
+        assert_eq!(
+            find("old-1", "/work/other"),
+            Some(project.join("old-1.jsonl"))
+        );
+        assert_eq!(find("../-work-my-shop/old-1", "/work/other"), None);
+    }
+
+    #[tokio::test]
+    async fn handoff_auto_reports_missing_logs() {
+        let dir = temp_dir("session-missing");
+        let (code, _, err) = cli(&dir, &["handoff", "auto", "--session", "missing.jsonl"]).await;
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("No Claude Code session log for \"missing.jsonl\""),
+            "{err}"
+        );
+
+        std::fs::write(dir.join("empty.jsonl"), "").unwrap();
+        let (code, _, err) = cli(&dir, &["handoff", "auto", "--session", "empty.jsonl"]).await;
+        assert_eq!(code, 1);
+        assert!(err.contains("no user request to hand off"), "{err}");
+    }
+
+    const CLAUDE_HOME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/claude-home");
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_ends_with_a_four_line_summary_of_the_last_30_days() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("init-audit");
+        // A stand-in for the real client: tests must not depend on what is installed.
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"2.1.358 (Claude Code)\"\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [
+            ("PATH", dir.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", CLAUDE_HOME),
+        ];
+        let (code, out, _) = cli_with_env(&dir, &env, &["init"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            &out[out.find("Claude Code 2.1.358").unwrap()..],
+            "Claude Code 2.1.358 · not connected to Ctxra yet
+
+Your last 30 days (3 session logs, read on this computer only)
+  Sessions / responses       3 / 6
+  Cost at API list prices    $2.97
+  Prompt-cache hit rate      20.1%
+  Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
+An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
+
+Next: ctxra connect claude
+"
+        );
+        for private in ["secret plan", "private", "\"s1\"", "work-a"] {
+            assert!(!out.contains(private), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_json_counts_each_response_once() {
+        let env = [("CLAUDE_CONFIG_DIR", CLAUDE_HOME)];
+        let dir = temp_dir("audit-json");
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit", "--json"]).await;
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["claude"],
+            json!({"found": false, "version": null, "baseUrl": "default"})
+        );
+        for (field, expected) in [
+            ("days", 30),
+            ("logFiles", 3),
+            ("sessions", 3),
+            ("responses", 6),
+            ("idleRewrites", 3),
+            ("activeDays", 2),
+            ("daysOverCap", 0),
+            ("cappedTokens", 403_500),
+        ] {
+            assert_eq!(report[field], expected, "{field}");
+        }
+        let usd = |field: &str| format!("{:.4}", report[field].as_f64().unwrap());
+        assert_eq!(usd("costUsd"), "2.9662");
+        assert_eq!(usd("cacheHitRatio"), "0.2008");
+        assert_eq!(usd("idleExtraUsd"), "2.0400");
+    }
+
+    #[tokio::test]
+    async fn audit_explains_itself_without_logs_or_client() {
+        let (code, out, _) = cli(&temp_dir("audit-empty"), &["audit"]).await;
+        assert_eq!(code, 0);
+        assert!(out.contains("Claude Code was not found on PATH · not connected"));
+        assert!(out.contains("No Claude Code sessions from the last 30 days"));
+        assert!(out.contains("Next: ctxra proxy"));
+    }
+
+    #[tokio::test]
+    async fn audit_tells_where_claude_code_sends_its_requests() {
+        let url = |value: &str| json!({"env": {"ANTHROPIC_BASE_URL": value}}).to_string();
+        let shell = [("ANTHROPIC_BASE_URL", "https://gateway.example")];
+        let cases: [(String, &[(&str, &str)], &str); 6] = [
+            ("{}".to_string(), &[], "default"),
+            (url("http://localhost:8787/"), &[], "proxy"),
+            (url("https://gateway.example"), &[], "other"),
+            ("{}".to_string(), &shell, "other"),
+            (url("http://127.0.0.1:8787"), &shell, "proxy"),
+            ("{ broken".to_string(), &[], "unreadable"),
+        ];
+        for (settings, env, expected) in cases {
+            let dir = temp_dir("audit-url");
+            std::fs::create_dir(dir.join(".claude")).unwrap();
+            std::fs::write(dir.join(".claude/settings.json"), &settings).unwrap();
+            let (_, out, _) = cli_with_env(&dir, env, &["audit", "--json"]).await;
+            let report: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(report["claude"]["baseUrl"], expected, "{settings}");
+        }
+    }
+
+    /// A home folder with these Claude Code settings; `None` for no settings file.
+    fn claude_home(settings: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = temp_dir("connect");
+        let file = dir.join(".claude/settings.json");
+        std::fs::create_dir(dir.join(".claude")).unwrap();
+        if let Some(text) = settings {
+            std::fs::write(&file, text).unwrap();
+        }
+        (dir, file)
+    }
+
+    fn file_count(settings_file: &Path) -> usize {
+        std::fs::read_dir(settings_file.parent().unwrap())
+            .unwrap()
+            .count()
+    }
+
+    fn read(file: &Path) -> String {
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_and_disconnect_bring_the_settings_back_byte_for_byte() {
+        let original = "{\n\t\"model\": \"opus\", \"env\": {},\n\t\"hooks\": {\"UserPromptSubmit\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"true\"}]}]}\n}";
+        let (dir, file) = claude_home(Some(original));
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions();
+        let (code, out, _) = cli(&dir, &["connect", "claude"]).await;
+        assert_eq!(code, 0);
+        assert!(out.contains("Undo: ctxra disconnect claude"), "{out}");
+        assert!(!out.contains("Warning"), "{out}");
+        let connected = read(&file);
+        let settings: Value = serde_json::from_str(&connected).unwrap();
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(
+            settings["env"],
+            json!({"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"})
+        );
+        let groups = settings["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(file_count(&file), 2); // the settings and one backup
+
+        let (_, out, _) = cli(&dir, &["connect", "claude"]).await;
+        assert!(out.contains("already connected"), "{out}");
+        assert_eq!((read(&file), file_count(&file)), (connected, 2));
+
+        let (_, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+        assert!(out.contains("is back to what it was"), "{out}");
+        assert_eq!((read(&file).as_str(), file_count(&file)), (original, 1));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions(), mode);
+        let (code, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+        assert!(code == 0 && out.contains("not connected to Ctxra"), "{out}");
+        assert_eq!(read(&file), original);
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_what_the_user_changed_after_connecting() {
+        let (dir, file) = claude_home(Some(r#"{"model": "opus"}"#));
+        cli(&dir, &["connect", "claude"]).await;
+        let mut settings: Value = serde_json::from_str(&read(&file)).unwrap();
+        settings["model"] = json!("sonnet");
+        settings["env"]["OTHER"] = json!("1");
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "command", "command": "mine"}));
+        std::fs::write(&file, settings.to_string()).unwrap();
+        let (_, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+        assert!(out.contains("changed after connecting") && out.contains("still there"));
+        let left: Value = serde_json::from_str(&read(&file)).unwrap();
+        assert_eq!(
+            left,
+            json!({
+                "model": "sonnet",
+                "env": {"OTHER": "1"},
+                "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "mine"}]}]}
+            })
+        );
+        assert_eq!(file_count(&file), 2);
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_a_settings_file_that_connect_made() {
+        let (dir, file) = claude_home(None);
+        let (_, out, _) = cli(&dir, &["connect", "claude"]).await;
+        assert!(out.contains("Backup: none"), "{out}");
+        assert_eq!(file_count(&file), 1);
+        cli(&dir, &["disconnect", "claude"]).await;
+        assert_eq!(file_count(&file), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_changes_nothing_when_that_would_not_be_safe() {
+        let gateway = [("ANTHROPIC_BASE_URL", "https://gateway.example")];
+        // The config file can come with a cloned project.
+        let host = [("CTXRA_HOST", "proxy.example")];
+        let cases: [(&str, &[(&str, &str)], &str); 8] = [
+            (
+                r#"{"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}}"#,
+                &[],
+                "already points to another address",
+            ),
+            ("{}", &gateway, "already points to another address"),
+            (
+                r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": 1}}"#,
+                &[],
+                "CLAUDE_CODE_USE_BEDROCK is set",
+            ),
+            (r#"{"disableAllHooks": true}"#, &[], "disableAllHooks"),
+            (r#"{"hooks": []}"#, &[], "unexpected structure"),
+            ("[]", &[], "unexpected structure"),
+            ("{ broken", &[], "not valid JSON"),
+            ("{}", &host, "not an address of this computer"),
+        ];
+        for (settings, env, reason) in cases {
+            let (dir, file) = claude_home(Some(settings));
+            let (code, _, err) = cli_with_env(&dir, env, &["connect", "claude"]).await;
+            assert_eq!(code, 1, "{settings}");
+            assert!(err.starts_with("Nothing was changed. "), "{err}");
+            assert!(err.contains(reason), "{err}");
+            assert_eq!((read(&file).as_str(), file_count(&file)), (settings, 1));
+        }
+        assert_eq!(cli(&temp_dir("connect-none"), &["connect"]).await.0, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_keeps_a_linked_settings_file_a_link() {
+        let (dir, file) = claude_home(None);
+        let real = dir.join("dotfiles.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        cli(&dir, &["connect", "claude"]).await;
+        assert!(read(&real).contains("ANTHROPIC_BASE_URL"));
+        cli(&dir, &["disconnect", "claude"]).await;
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert_eq!(read(&real), "{}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_hook_stops_the_prompt_while_the_proxy_is_off() {
+        let (dir, file) = claude_home(Some("{}"));
+        cli_with_env(&dir, &[("CTXRA_PORT", "9")], &["connect", "claude"]).await;
+        let settings: Value = serde_json::from_str(&read(&file)).unwrap();
+        let hook = &settings["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+        let output = std::process::Command::new("sh")
+            .args(["-c", hook["command"].as_str().unwrap()])
+            .output()
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["decision"], "block");
+        let reason = answer["reason"].as_str().unwrap();
+        assert!(reason.contains("ctxra proxy. ") && reason.contains("ctxra disconnect claude"));
+    }
+
+    #[tokio::test]
+    async fn connect_warns_first_when_the_last_30_days_were_above_the_caps() {
+        let (dir, _) = claude_home(None);
+        let logs = dir.join(".claude/projects/-work-a");
+        std::fs::create_dir_all(&logs).unwrap();
+        for name in ["s1.jsonl", "s2.jsonl"] {
+            let from = Path::new(CLAUDE_HOME).join("projects/-work-a").join(name);
+            std::fs::write(logs.join(name), std::fs::read(from).unwrap()).unwrap();
+        }
+        let env = [("CTXRA_DAILY_USD", "0.0001"), ("CTXRA_MONTHLY_USD", "1")];
+        let (_, out, _) = cli_with_env(&dir, &env, &["connect", "claude"]).await;
+        assert!(
+            out.starts_with("Warning: the proxy stops requests above a cap\n"),
+            "{out}"
+        );
+        assert!(out.contains("are above the monthly cap."), "{out}");
+        assert!(
+            out.contains("To use them: ctxra audit --apply-caps"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_suggests_caps_and_raises_them_only_when_asked() {
+        let dir = temp_dir("caps");
+        let config = dir.join(".ctxra/config.json");
+        std::fs::create_dir(dir.join(".ctxra")).unwrap();
+        let before = r#"{"budgets": {"dailyUsd": 1, "monthlyUsd": 400}, "note": "mine"}"#;
+        std::fs::write(&config, before).unwrap();
+        let env = [("CLAUDE_CONFIG_DIR", CLAUDE_HOME)];
+
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit"]).await;
+        assert!(out.contains("  Suggested caps   day $3.00 or 2.00M tokens · month $400.00 or 40.00M tokens\n  To use them: ctxra audit --apply-caps\n\nNext: "), "{out}");
+        assert_eq!(read(&config), before);
+
+        let (code, out, _) = cli_with_env(&dir, &env, &["audit", "--apply-caps"]).await;
+        assert!(code == 0 && out.contains("now     day $3.00 or"), "{out}");
+        let after: Value = serde_json::from_str(&read(&config)).unwrap();
+        assert_eq!(
+            after,
+            json!({"budgets": {"dailyUsd": 3, "monthlyUsd": 400}, "note": "mine"})
+        );
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit", "--apply-caps"]).await;
+        assert!(out.contains("Nothing was changed"), "{out}");
+
+        let env = [env[0], ("CTXRA_DAILY_USD", "1")];
+        let empty = temp_dir("caps-none");
+        let (code, _, err) = cli_with_env(&empty, &env, &["audit", "--apply-caps"]).await;
+        assert!(
+            code == 1 && err.contains("Run \"ctxra init\" first"),
+            "{err}"
+        );
     }
 }

@@ -102,9 +102,12 @@ export const DEFAULT_PATTERNS: readonly SecretPattern[] = [
     id: 'env_assignment',
     label: '.env secret assignment',
     regex:
-      /(?<prefix>^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(?<secret>"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)/,
+      /(?<prefix>^[ \t]*(?:\d+[\t→])?[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(?<secret>"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)/m,
   },
 ];
+
+/** A value that was already masked, for example in a pasted handoff packet. */
+export const isPlaceholder = (value: string): boolean => value.replace(/^["']/, '').startsWith(PLACEHOLDER_PREFIX);
 
 function maskPreview(value: string): string {
   const trimmed = value.trim();

@@ -9,6 +9,7 @@ import {
   defaultConfigPath,
   loadConfig,
   type ConfigOverrides,
+  type CtxraConfig,
   type LoadedConfig,
 } from './core/config.js';
 import { FinOpsEngine, MAIN_AGENT, type FinOpsSnapshot } from './core/finops.js';
@@ -22,6 +23,9 @@ import {
   type HandoffPacket,
 } from './core/handoff.js';
 import { HandoffStore } from './core/handoff-store.js';
+import { findClaudeLog, fitSessionDraft, readClaudeLog, type SessionDraft } from './core/claude-log.js';
+import { ConnectError, connectClaude, disconnectClaude, localProxyUrl } from './core/claude-connect.js';
+import { AUDIT_DAYS, auditClaudeLogs, claudeConfigDir, detectClaude, suggestCaps, type Caps, type ClaudeInstall, type LogAudit } from './core/claude-audit.js';
 import { createSecretGuard, redactDeep } from './core/secret-guard.js';
 import { isRecord } from './core/tokens.js';
 import {
@@ -55,6 +59,8 @@ USAGE
 COMMANDS
   init       Create .ctxra/config.json with default budgets, loop guard, and pricing
   proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
+  audit      Sum up what your Claude Code sessions cost in the last 30 days
+  connect    Send Claude Code through the proxy (disconnect undoes it)
   metrics    Show spend, prompt-cache rate, loop stats, and budget status
   handoff    Create and inspect ~2,000-token handoff packets between agents
 
@@ -65,7 +71,7 @@ GLOBAL OPTIONS
 Run \`ctxra <command> --help\` for command-specific options.
 `;
 
-const HANDOFF_HELP = `Usage: ctxra handoff <create|show|list|validate> [options]
+const HANDOFF_HELP = `Usage: ctxra handoff <create|auto|show|list|validate> [options]
 
 Create a ~2,000-token handoff packet so the next agent (Claude Code → Cursor → Codex)
 starts with the goal, decisions, failed attempts, and next steps instead of re-reading
@@ -78,6 +84,10 @@ the whole session.
 
   ctxra handoff create --goal "Ship the proxy" [--from codex --to claude-code]
       Quick packet with only a goal.
+
+  ctxra handoff auto [--session latest]
+      Draft a packet from a Claude Code session log on this computer, without calling a model.
+      Takes latest (this folder), a session id from \`ctxra metrics\`, or a .jsonl file.
 
   ctxra handoff show [id] [--format md|json] [--out <file>]
       Print a saved packet (default: the latest).
@@ -208,7 +218,8 @@ async function cmdInit(args: string[], io: CliIO): Promise<number> {
       '  1. Start the proxy',
       '       ctxra proxy',
       '  2. Point your agents at it',
-      '       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787',
+      '       ctxra connect claude                              # Claude Code; undo with: ctxra disconnect claude',
+      '       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787   # other Anthropic clients',
       '       export OPENAI_BASE_URL=http://127.0.0.1:8787/v1   # with --upstream https://api.openai.com',
       '  3. Watch spend, prompt-cache hit rate, and loop alerts',
       '       ctxra metrics',
@@ -217,7 +228,208 @@ async function cmdInit(args: string[], io: CliIO): Promise<number> {
       '',
     ].join('\n'),
   );
+  const config = loadConfigOrReport(io, configFlag);
+  if (!config) return 1;
+  io.stdout(`\n${formatAudit(config.config, ...runAudit(config.config, io))}`);
   return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                    audit                                   */
+/* -------------------------------------------------------------------------- */
+
+function runAudit(config: CtxraConfig, io: CliIO): [ClaudeInstall, LogAudit] {
+  const { host, port } = config.proxy;
+  return [detectClaude(io.env, localProxyUrl(host, port) ?? `http://${host}:${port}`), auditClaudeLogs(config, claudeConfigDir(io.env), io.now())];
+}
+
+const BASE_URL_TEXT: Record<ClaudeInstall['baseUrl'], string> = {
+  default: 'not connected to Ctxra yet',
+  proxy: 'connected to Ctxra',
+  other: 'ANTHROPIC_BASE_URL already points to another address',
+  unreadable: 'settings.json could not be read',
+};
+
+const formatCaps = (caps: Caps): string =>
+  `day ${fmtUsd(caps.dailyUsd)} or ${fmtTokens(caps.dailyTokens)} tokens · month ${fmtUsd(caps.monthlyUsd)} or ${fmtTokens(caps.monthlyTokens)} tokens`;
+
+/** Empty when the last 30 days fit the caps. */
+function capWarning(config: CtxraConfig, logs: LogAudit): string[] {
+  const suggested = suggestCaps(config.budgets, logs);
+  if (suggested === null) return [];
+  const { monthlyUsd, monthlyTokens } = config.budgets;
+  const lines = ['Warning: the proxy stops requests above a cap', `  Your caps        ${formatCaps(config.budgets)}`];
+  if (logs.daysOverCap > 0) lines.push(`  You were above the daily cap on ${logs.daysOverCap} of ${logs.activeDays} days.`);
+  if (logs.costUsd > monthlyUsd || logs.cappedTokens > monthlyTokens) {
+    lines.push(`  Your last ${AUDIT_DAYS} days (${fmtUsd(logs.costUsd)}, ${fmtTokens(logs.cappedTokens)} tokens) are above the monthly cap.`);
+  }
+  lines.push(`  Suggested caps   ${formatCaps(suggested)}`, '  To use them: ctxra audit --apply-caps', '');
+  return lines;
+}
+
+/** Raises the caps in the config file and leaves everything else in it alone. */
+function applyCaps({ config, configPath, fileExists }: LoadedConfig, logs: LogAudit, io: CliIO): number {
+  const suggested = suggestCaps(config.budgets, logs);
+  if (suggested === null) {
+    io.stdout(`Your last ${AUDIT_DAYS} days fit your caps. Nothing was changed.\n`);
+    return 0;
+  }
+  if (!fileExists) {
+    io.stderr(`There is no config file at ${configPath}. Run "ctxra init" first.\n`);
+    return 1;
+  }
+  const raised = Object.entries(suggested).filter(([key, cap]) => cap !== config.budgets[key as keyof Caps]);
+  try {
+    const file = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, object | undefined>;
+    file.budgets = { ...file.budgets, ...Object.fromEntries(raised) };
+    fs.writeFileSync(configPath, `${JSON.stringify(file, null, 2)}\n`);
+  } catch (error) {
+    io.stderr(`Could not write ${configPath}: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  io.stdout(
+    `Changed the caps in ${displayPath(io.cwd, configPath)}\n  before  ${formatCaps(config.budgets)}\n  now     ${formatCaps(suggested)}\nRestart the proxy if it is running.\n`,
+  );
+  return 0;
+}
+
+function formatAudit(config: CtxraConfig, claude: ClaudeInstall, logs: LogAudit): string {
+  const count = (n: number): string => n.toLocaleString('en-US');
+  const name = !claude.found ? 'Claude Code was not found on PATH' : `Claude Code ${claude.version ?? '(unknown version)'}`;
+  const lines = [`${name} · ${BASE_URL_TEXT[claude.baseUrl]}`, ''];
+  if (logs.responses === 0) {
+    lines.push(`No Claude Code sessions from the last ${AUDIT_DAYS} days on this computer, so there is nothing to sum up yet.`);
+  } else {
+    const share = logs.costUsd > 0 ? logs.idleExtraUsd / logs.costUsd : 0;
+    lines.push(
+      `Your last ${AUDIT_DAYS} days (${count(logs.logFiles)} session logs, read on this computer only)`,
+      `  Sessions / responses       ${count(logs.sessions)} / ${count(logs.responses)}`,
+      `  Cost at API list prices    ${fmtUsd(logs.costUsd)}`,
+      `  Prompt-cache hit rate      ${fmtPct(logs.cacheHitRatio)}`,
+      `  Cache rebuilt after 60+ idle minutes  ${fmtUsd(logs.idleExtraUsd)} extra (${fmtPct(share)}, ${count(logs.idleRewrites)} times)`,
+      'An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.',
+    );
+  }
+  lines.push('', ...capWarning(config, logs), `Next: ctxra ${claude.found && claude.baseUrl === 'default' ? 'connect claude' : 'proxy'}`, '');
+  return lines.join('\n');
+}
+
+async function cmdAudit(args: string[], io: CliIO): Promise<number> {
+  const usage = `Usage: ctxra audit [options]
+
+Sums up the Claude Code sessions of the last ${AUDIT_DAYS} days from the logs on this computer.
+Calls no API and prints totals only: no prompts, paths, or session ids.
+
+Options:
+  --json              Print the totals as JSON
+  --apply-caps        Raise the caps that these days were above to the suggested ones
+  --config <path>     Config file with your prices and caps (default .ctxra/config.json)
+  -h, --help          Show this help
+`;
+  const parsed = parseOptions(
+    args,
+    { json: { type: 'boolean' }, 'apply-caps': { type: 'boolean' }, config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    usage,
+    io,
+  );
+  if (!parsed) return 1;
+  if (parsed.values.help === true) {
+    io.stdout(usage);
+    return 0;
+  }
+  const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'));
+  if (!loaded) return 1;
+  const [claude, logs] = runAudit(loaded.config, io);
+  if (parsed.values['apply-caps'] === true) return applyCaps(loaded, logs, io);
+  const report = { claude, days: AUDIT_DAYS, ...logs, suggestedCaps: suggestCaps(loaded.config.budgets, logs) };
+  io.stdout(parsed.values.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatAudit(loaded.config, claude, logs));
+  return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            connect / disconnect                            */
+/* -------------------------------------------------------------------------- */
+
+function cmdConnect(command: 'connect' | 'disconnect', args: string[], io: CliIO): number {
+  const connect = command === 'connect';
+  const usage = connect
+    ? `Usage: ctxra connect claude [options]
+
+Adds the proxy address and one hook to the Claude Code user settings, after a backup. The hook stops a
+prompt with a message when the proxy is off; without it Claude Code would hang.
+Undo with: ctxra disconnect claude
+
+Options:
+  --config <path>     Config file with the proxy port (default .ctxra/config.json)
+  -h, --help          Show this help
+`
+    : `Usage: ctxra disconnect claude
+
+Puts the Claude Code user settings back as they were before "ctxra connect claude". If you changed them
+since, only the proxy address and the hook are removed.
+
+Options:
+  -h, --help          Show this help
+`;
+  const help = { help: { type: 'boolean', short: 'h' } } as const;
+  const parsed = parseOptions(args, connect ? { config: { type: 'string' }, ...help } : help, usage, io);
+  if (!parsed) return 1;
+  if (parsed.values.help === true) {
+    io.stdout(usage);
+    return 0;
+  }
+  if (parsed.positionals.length !== 1 || parsed.positionals[0] !== 'claude') {
+    io.stderr(usage);
+    return 1;
+  }
+  const configDir = claudeConfigDir(io.env);
+  try {
+    if (!connect) {
+      const { file, result, backup } = disconnectClaude(configDir);
+      const text = {
+        'not-connected': `Claude Code is not connected to Ctxra. Nothing was changed.`,
+        restored: `Disconnected. ${file} is back to what it was.`,
+        removed: `Disconnected. ${file} changed after connecting, so only the proxy address and the hook were removed.`,
+      }[result];
+      io.stdout(`${text}\n`);
+      if (backup !== null) io.stdout(`The copy from before connecting is still there: ${backup}\n`);
+      if (result !== 'not-connected') io.stdout('Restart open Claude Code sessions.\n');
+      return 0;
+    }
+    const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'));
+    if (!loaded) return 1;
+    const { config } = loaded;
+    const url = localProxyUrl(config.proxy.host, config.proxy.port);
+    if (url === null) throw new ConnectError('proxy.host is not an address of this computer (127.0.0.1 or localhost).');
+    const warning = capWarning(config, auditClaudeLogs(config, configDir, io.now()));
+    const { file, changed, backup } = connectClaude(configDir, url, io.env, io.now());
+    if (!changed) {
+      io.stdout(`Claude Code is already connected to ${url}. Nothing was changed.\n`);
+      return 0;
+    }
+    io.stdout(
+      [
+        ...warning,
+        `Connected Claude Code to ${url}`,
+        '',
+        `Changed ${file}`,
+        `  + env.ANTHROPIC_BASE_URL = ${url}`,
+        '  + a UserPromptSubmit hook that stops with a message when the proxy is off',
+        `Backup: ${backup ?? 'none, there was no settings file'}`,
+        '',
+        'Claude Code turns Remote Control off while it uses another address.',
+        '',
+        'Next: ctxra proxy (keep it running), then start a new Claude Code session',
+        'Undo: ctxra disconnect claude',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    io.stderr(`Nothing was changed. ${reason}\n`);
+    return 1;
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -335,6 +547,7 @@ Options:
       config.idleGuard.enabled
         ? `  idle guard  prompt cache expired and ${fmtUsd(config.idleGuard.minExtraUsd)}+ extra → ${config.idleGuard.pauseOnExpired ? 'pause once' : 'warn'}`
         : '  idle guard  disabled',
+      `  secrets     ${config.secretGuard.mode === 'off' ? 'not checked' : `${config.secretGuard.mode} when a request contains a credential`}`,
       '',
       'Point your agent at the proxy:',
       `  export ANTHROPIC_BASE_URL=${running.url}`,
@@ -417,7 +630,7 @@ export function formatMetricsReport(
       const state = s.expiresInMinutes > 0 ? `cache expires in ${s.expiresInMinutes} min` : 'cache expired';
       lines.push(`    ${s.sessionId.padEnd(36)} ${state} · continuing ${s.expiresInMinutes > 0 ? 'later ' : ''}costs about ${fmtUsd(s.extraUsd)} extra`);
     }
-    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff create');
+    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>');
   }
   lines.push('');
 
@@ -570,6 +783,8 @@ async function cmdHandoff(args: string[], io: CliIO): Promise<number> {
   switch (sub) {
     case 'create':
       return cmdHandoffCreate(rest, io);
+    case 'auto':
+      return cmdHandoffCreate(rest, io, true);
     case 'show':
       return cmdHandoffShow(rest, io);
     case 'list':
@@ -589,12 +804,20 @@ function openHandoffStore(io: CliIO, values: OptionValues): HandoffStore | null 
   return new HandoffStore(path.join(dataDir, 'handoffs.jsonl'));
 }
 
-async function cmdHandoffCreate(args: string[], io: CliIO): Promise<number> {
-  const usage = `Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
+/** `handoff create`, or `handoff auto` when the input is a session log. */
+async function cmdHandoffCreate(args: string[], io: CliIO, auto = false): Promise<number> {
+  const head = auto
+    ? `Usage: ctxra handoff auto [--session <id>] [options]
+
+Options:
+  --session <id>       Claude Code session log: latest (default), a session id, or a .jsonl file
+  --goal <text>        Replace the goal taken from the log`
+    : `Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
 
 Options:
   --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)
-  --goal <text>        Quick goal without an input file
+  --goal <text>        Quick goal without an input file`;
+  const usage = `${head}
   --from <agent>       Sending agent (default: claude-code, or "from" in the input)
   --to <agent>         Receiving agent
   --project <name>     Project label
@@ -609,7 +832,7 @@ Options:
   const parsed = parseOptions(
     args,
     {
-      file: { type: 'string' },
+      [auto ? 'session' : 'file']: { type: 'string' },
       goal: { type: 'string' },
       from: { type: 'string' },
       to: { type: 'string' },
@@ -645,7 +868,8 @@ Options:
 
   const fileFlag = strOpt(parsed.values, 'file');
   const goalFlag = strOpt(parsed.values, 'goal');
-  if (fileFlag === undefined && goalFlag === undefined) {
+  const sessionFlag = auto ? (strOpt(parsed.values, 'session') ?? 'latest') : undefined;
+  if (fileFlag === undefined && goalFlag === undefined && sessionFlag === undefined) {
     io.stderr(`Provide --file <handoff.json> or --goal <text>.\n\n${usage}`);
     return 1;
   }
@@ -674,6 +898,28 @@ Options:
     inputRecord = parsedInput;
   }
 
+  let logPath: string | null = null;
+  if (sessionFlag !== undefined) {
+    const configDir = claudeConfigDir(io.env);
+    let draft: SessionDraft | null;
+    try {
+      logPath = findClaudeLog(sessionFlag, configDir, io.cwd);
+      if (logPath === null) {
+        io.stderr(`No Claude Code session log for "${sessionFlag}" (looked in ${configDir}).\n`);
+        return 1;
+      }
+      draft = readClaudeLog(fs.readFileSync(logPath, 'utf8'));
+    } catch (error) {
+      io.stderr(`Cannot read the session log: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 1;
+    }
+    if (draft === null) {
+      io.stderr(`${logPath} has no user request to hand off.\n`);
+      return 1;
+    }
+    inputRecord = { ...draft };
+  }
+
   if (goalFlag !== undefined) inputRecord.goal = goalFlag;
   const fromFlag = strOpt(parsed.values, 'from');
   if (fromFlag !== undefined) inputRecord.from = fromFlag;
@@ -699,6 +945,11 @@ Options:
       const ids = [...new Set(findings.map((finding) => finding.patternId))].join(', ');
       findingsSummary = `masked ${findings.length} potential secret${findings.length === 1 ? '' : 's'} (${ids})\n`;
     }
+  }
+
+  if (logPath !== null) {
+    const draft = inputRecord as unknown as SessionDraft & Pick<HandoffInput, 'from' | 'to' | 'tokenBudget'>;
+    inputRecord = { ...fitSessionDraft(draft, { from: draft.from, to: draft.to, tokenBudget: draft.tokenBudget }) };
   }
 
   let packet: HandoffPacket;
@@ -737,6 +988,10 @@ Options:
     return 1;
   }
 
+  if (logPath !== null) {
+    io.stderr(`drafted from ${displayPath(io.cwd, logPath)} without calling a model\n`);
+    io.stderr('note: decisions are not in the log; add them yourself before you paste the packet\n');
+  }
   if (findingsSummary !== '') io.stderr(findingsSummary);
   for (const warning of [...new Set(warnings)]) io.stderr(`warning: ${warning}\n`);
   io.stderr(`saved ${packet.id} · ${packet.tokenBudget.used}/${packet.tokenBudget.limit} tokens · ${displayPath(io.cwd, store.filePath)}\n`);
@@ -930,6 +1185,11 @@ export async function runCli(argv: string[], io: Partial<CliIO> = {}): Promise<n
       return 0;
     case 'init':
       return cmdInit(rest, full);
+    case 'audit':
+      return cmdAudit(rest, full);
+    case 'connect':
+    case 'disconnect':
+      return cmdConnect(command, rest, full);
     case 'proxy':
       return cmdProxy(rest, full);
     case 'metrics':

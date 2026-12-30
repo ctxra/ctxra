@@ -178,6 +178,37 @@ Assumed: a 2,000-token packet and a new session that starts with 44,307 tokens (
 - **The cost of long tool results is an estimate.** Text is converted to tokens with Ctxra's approximation (about 4 ASCII characters or 1 other character per token), written to the cache once and read by every later response until the next compaction.
 - Logs that Claude Code has already deleted are missing.
 
+## Coming back late: continue, or `ctxra handoff auto` and a new session
+
+The simulation above assumes the packet size and leaves out what a new session spends to find its way. This comparison fills both gaps as far as the logs allow, for the same 50 returns:
+
+```bash
+cargo build --release --manifest-path engine/Cargo.toml
+python3 benchmarks/run_replay.py --until 2026-12-30T12:00:00Z --handoff ~/.claude/projects/<folder>...
+```
+
+| Condition | Value |
+| --- | --- |
+| Returns after 60+ idle minutes that cost $1+ extra | 50 |
+| Model calls to write the packets | 0 |
+| Packet size, really written from each log | median 1,514 tokens, max 1,990 |
+| First request of a new session in these logs | median 44,148 tokens |
+| New sessions with 10+ requests, used for the warm-up cost | 91 |
+
+|  | Cost at API list prices | Against continuing |
+| --- | --- | --- |
+| Continue: write the old context to the cache again (recorded) | $145.65 |  |
+| New session: first request with the packet | $20.41 | $125.23 less |
+| ... and a typical warm-up: requests 2 to 10 of a new session, median | $51.96 | $93.69 less |
+| ... and an expensive warm-up, 75th percentile | $78.41 | $67.24 less |
+
+- **Measured:** what continuing cost, and the size of the packet that `ctxra handoff auto` wrote from each log as it was at that moment, without calling a model.
+- **Estimated:** the cost of the new session. None was really started. Its first request is the median first request of new sessions plus the packet, all written to the 1-hour cache.
+- **The warm-up stands in for reading files again.** It charges the new session for requests 2 to 10 of real new sessions on top of the work itself. Those requests also did useful work, so this counts too much for a typical session, but a large task can need more than 10 requests to catch up.
+- **Not counted:** later requests, which are cheaper in the new session because its context is smaller.
+- **Not known:** whether the agent does equally good work from the packet. In these logs the edit tools named a changed file in only 40 of 175 sessions, because most changes went through shell commands. Decisions are never filled in.
+- With the typical warm-up the difference is 7.5% of all cost in these logs, with the expensive one 5.4%. Treat it as an estimate, not a saving.
+
 ## Proxy overhead
 
 See [`engine/README.md`](engine/README.md#benchmarks).

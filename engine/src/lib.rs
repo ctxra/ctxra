@@ -4,12 +4,16 @@
 //! the same config precedence, hashing, budget verdicts, handoff packet schema, secret
 //! guard patterns, proxy endpoints and HTTP headers.
 
+pub mod claude_audit;
+pub mod claude_connect;
+pub mod claude_log;
 pub mod cli;
 pub mod config;
 pub mod finops;
 pub mod handoff;
 pub mod handoff_store;
 pub mod proxy;
+pub mod request_guard;
 pub mod secret_guard;
 pub mod tokens;
 pub mod util;

@@ -437,6 +437,72 @@ test('idle guard: pauses once with a status agents do not retry, then lets the n
   assert.match(text, /ctxra_cache_expired_warned_total 1/);
 });
 
+/* -------------------------------- secret guard ---------------------------- */
+
+const FAKE_KEY = ['sk', 'ant', 'api03', 'A1b2C3d4'.repeat(4)].join('-');
+const GUARDED_BODIES: Record<string, (text: string) => unknown> = {
+  '/v1/messages': (text) => messageBody(text),
+  '/v1/chat/completions': (text) => ({ model: 'gpt-6', messages: [{ role: 'user', content: text }] }),
+  '/v1/responses': (text) => ({ model: 'gpt-6', input: text }),
+  '/v1/messages/count_tokens': (text) => messageBody(text), // not metered, but it carries the whole conversation
+};
+
+for (const mode of ['off', 'warn', 'block'] as const) {
+  test(`secret guard: mode ${mode} on every path that carries a conversation`, async () => {
+    const { proxy, upstream, dataDir } = await startHarness({ secretGuard: { mode } });
+    for (const [pathname, body] of Object.entries(GUARDED_BODIES)) {
+      const before = upstream.hits.length;
+      const response = await post(proxy, pathname, body(`deploy with ${FAKE_KEY}`));
+      const blocked = mode === 'block';
+      assert.equal(upstream.hits.length - before, blocked ? 0 : 1, pathname);
+      assert.equal(response.status === 403, blocked, pathname);
+      assert.equal(response.headers.get('x-ctxra-secret-guard'), mode === 'off' ? null : `${mode}; count=1; rules=anthropic_key`);
+      if (!blocked) {
+        assert.ok(upstream.hits.at(-1)!.body.includes(FAKE_KEY), 'the request is forwarded unchanged');
+        continue;
+      }
+      assert.equal(response.headers.get('x-should-retry'), 'false');
+      const text = await response.text();
+      assert.match(text, /ctxra_secret_blocked.*Anthropic API key.*\/rewind/);
+      assert.ok(!text.includes(FAKE_KEY));
+    }
+    const { secretGuard } = (await (await fetch(`${proxy.url}/metrics`)).json()) as Record<string, any>;
+    assert.deepEqual(secretGuard, { mode, warned: mode === 'warn' ? 4 : 0, blocked: mode === 'block' ? 4 : 0 });
+    assert.equal(fs.existsSync(path.join(dataDir, '.ctxra', 'security-audit.jsonl')), mode !== 'off');
+  });
+}
+
+test('secret guard: the audit log names the rule once per session and never holds the secret', async () => {
+  const { proxy, dataDir } = await startHarness({ secretGuard: { mode: 'block' } });
+  fs.mkdirSync(path.join(dataDir, '.ctxra'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, '.ctxra', 'secret-guard.salt'), 'a'.repeat(64));
+  const send = (session: string): Promise<Response> =>
+    fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-claude-code-session-id': session },
+      body: JSON.stringify(messageBody(`PORT=1\nDB_PASSWORD=hunter2hunter2\nkey ${FAKE_KEY}`)),
+    });
+  for (const session of ['s1', 's1', 's2']) assert.equal((await send(session)).status, 403);
+  const log = fs.readFileSync(path.join(dataDir, '.ctxra', 'security-audit.jsonl'), 'utf8');
+  assert.doesNotMatch(log, /hunter2|sk-ant/);
+  const rows = log.trim().split('\n').map((line) => JSON.parse(line) as Record<string, string>);
+  assert.deepEqual(rows.map(({ ts, ...row }) => [typeof ts, ...Object.values(row)]), [
+    ['string', 'block', 'env_assignment', '731577ca', 's1'],
+    ['string', 'block', 'anthropic_key', '1e774eb6', 's1'],
+    ['string', 'block', 'env_assignment', '731577ca', 's2'],
+    ['string', 'block', 'anthropic_key', '1e774eb6', 's2'],
+  ]);
+});
+
+test('secret guard: block mode only warns about rules that also match harmless text, and ignores masked values', async () => {
+  const { proxy, upstream } = await startHarness({ secretGuard: { mode: 'block' } });
+  const warned = await post(proxy, '/v1/messages', messageBody('API_TOKEN=change-me'));
+  assert.equal(warned.headers.get('x-ctxra-secret-guard'), 'warn; count=1; rules=env_assignment');
+  const masked = await post(proxy, '/v1/messages', messageBody('API_TOKEN=[CTXRA_SECRET_1]\nDB_PASSWORD="[CTXRA_SECRET_2]"'));
+  assert.equal(masked.headers.get('x-ctxra-secret-guard'), null);
+  assert.equal(upstream.hits.length, 2);
+});
+
 /* -------------------------------- passthrough ----------------------------- */
 
 test('GET passthrough: non-metered paths are forwarded transparently', async () => {

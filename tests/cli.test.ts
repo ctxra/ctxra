@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { runCli, type CliIO } from '../src/cli.js';
+import { findClaudeLog } from '../src/core/claude-log.js';
 
 interface Captured {
   code: number;
@@ -11,7 +14,9 @@ interface Captured {
   err: string;
 }
 
-async function cli(cwd: string, ...args: string[]): Promise<Captured> {
+const cli = (cwd: string, ...args: string[]): Promise<Captured> => cliWithEnv(cwd, {}, ...args);
+
+async function cliWithEnv(cwd: string, env: Record<string, string>, ...args: string[]): Promise<Captured> {
   let out = '';
   let err = '';
   const io: Partial<CliIO> = {
@@ -22,6 +27,7 @@ async function cli(cwd: string, ...args: string[]): Promise<Captured> {
     stderr: (text) => {
       err += text;
     },
+    env: { HOME: cwd, ...env }, // never the real home folder: init and audit read the session logs in it
     now: () => Date.parse('2026-12-30T01:00:00.000Z'),
   };
   const code = await runCli(args, io);
@@ -255,4 +261,289 @@ test('handoff: --data-dir and --config are honored', async () => {
   const listed = await cli(dir, 'handoff', 'list', '--data-dir', dataDir);
   assert.equal(listed.code, 0);
   assert.match(listed.out, /use a custom data dir/);
+});
+
+const SESSION_LOG = fs.readFileSync(new URL('../../tests/fixtures/claude-session.jsonl', import.meta.url), 'utf8');
+
+const userRow = (text: string): string => JSON.stringify({ type: 'user', cwd: '/work/shop', message: { role: 'user', content: text } });
+
+test('handoff auto: drafts a packet from a session log', async () => {
+  const dir = tempDir();
+  fs.writeFileSync(path.join(dir, 'log.jsonl'), SESSION_LOG);
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'log.jsonl', '--format', 'json');
+  assert.equal(created.code, 0, created.err);
+  const packet = JSON.parse(created.out) as Record<string, any>;
+  assert.equal(packet.goal, 'Refund endpoint');
+  assert.equal(packet.project, 'shop');
+  assert.deepEqual(packet.touchedFiles, [
+    { path: '/etc/shop.conf', change: 'edited once' },
+    { path: 'src/refund.ts', change: 'written, edited 2 times' },
+    { path: 'src/routes.ts', change: 'edited once' },
+  ]);
+  assert.deepEqual(packet.failedAttempts, [
+    { attempt: 'Bash: npm run e2e', error: 'Exit code 1 connection refused' },
+    { attempt: 'Edit: /work/shop/src/never.ts', error: 'String to replace not found in file.' },
+  ]);
+  assert.deepEqual(packet.nextSteps.map((next: { step: string }) => next.step), [
+    'Continue from the last request: 환불 한도를 10만원으로 넣어 줘',
+    'The last session stopped here, in its own words: 한도 검사를 넣었습니다. e2e는 아직 실패합니다.',
+    'Commands that worked last, latest first: `npm test`',
+    'Check `git status` first: files changed by shell commands are not listed here.',
+  ]);
+  assert.match(created.err, /drafted from log\.jsonl without calling a model/);
+  assert.match(created.err, /decisions are not in the log/);
+
+  const renamed = await cli(dir, 'handoff', 'auto', '--session', 'log.jsonl', '--goal', 'Ship refunds', '--format', 'json');
+  assert.equal(JSON.parse(renamed.out).goal, 'Ship refunds');
+});
+
+test('handoff auto: a long session fits the limit and a cut never exposes a secret', async () => {
+  const dir = tempDir();
+  // The 1,200-character cut lands inside the key.
+  const secret = `sk-ant-api03-${'A1b2C3d4'.repeat(8)}`;
+  fs.writeFileSync(path.join(dir, 'long.jsonl'), userRow(`${'x '.repeat(590)}${secret} ${'긴 요청 '.repeat(4000)}`));
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'long.jsonl', '--format', 'json');
+  assert.equal(created.code, 0, created.err);
+  assert.ok(JSON.parse(created.out).tokenBudget.remaining >= 0);
+  assert.doesNotMatch(created.out, /sk-ant-api03/);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, '.ctxra', 'handoffs.jsonl'), 'utf8'), /sk-ant-api03/);
+});
+
+test('handoff auto: masks .env lines quoted anywhere in the last request', async () => {
+  const dir = tempDir();
+  const lines = 'Use this file:\nPORT=1\nDB_PASSWORD=abc12345\n     3\tADMIN_TOKEN=zyx98765';
+  fs.writeFileSync(path.join(dir, 'env.jsonl'), userRow(lines));
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'env.jsonl');
+  assert.equal(created.code, 0, created.err);
+  assert.match(created.err, /masked/);
+  assert.doesNotMatch(created.out, /abc12345|zyx98765/);
+  assert.match(created.out, /PORT=1/);
+});
+
+test('findClaudeLog: finds the newest log of a folder, or a session id in any project', () => {
+  const config = tempDir();
+  const project = path.join(config, 'projects', '-work-my-shop');
+  fs.mkdirSync(project, { recursive: true });
+  for (const [name, at] of [['new-1', 2000], ['old-1', 1000]] as const) {
+    fs.writeFileSync(path.join(project, `${name}.jsonl`), '');
+    fs.utimesSync(path.join(project, `${name}.jsonl`), at, at);
+  }
+  assert.equal(findClaudeLog('latest', config, '/work/my_shop'), path.join(project, 'new-1.jsonl'));
+  assert.equal(findClaudeLog('latest', config, '/work/other'), null);
+  assert.equal(findClaudeLog('old-1', config, '/work/other'), path.join(project, 'old-1.jsonl'));
+  assert.equal(findClaudeLog('../-work-my-shop/old-1', config, '/work/other'), null);
+});
+
+test('handoff auto: says so when there is nothing to draft from', async () => {
+  const dir = tempDir();
+  const missing = await cli(dir, 'handoff', 'auto', '--session', 'missing.jsonl');
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /No Claude Code session log for "missing\.jsonl"/);
+
+  fs.writeFileSync(path.join(dir, 'empty.jsonl'), '');
+  const empty = await cli(dir, 'handoff', 'auto', '--session', 'empty.jsonl');
+  assert.equal(empty.code, 1);
+  assert.match(empty.err, /no user request to hand off/);
+});
+
+const CLAUDE_HOME = fileURLToPath(new URL('../../tests/fixtures/claude-home', import.meta.url));
+
+/** A stand-in for the real client: tests must not depend on what is installed. */
+function fakeClaude(dir: string): string {
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\necho "2.1.358 (Claude Code)"\n', { mode: 0o755 });
+  return bin;
+}
+
+test('init ends with a four-line summary of the last 30 days and changes nothing of Claude Code', async () => {
+  const dir = tempDir();
+  const before = fs.readdirSync(CLAUDE_HOME);
+  const { code, out } = await cliWithEnv(dir, { PATH: fakeClaude(dir), CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'init');
+  assert.equal(code, 0);
+  assert.equal(
+    out.slice(out.indexOf('Claude Code 2.1.358')),
+    `Claude Code 2.1.358 · not connected to Ctxra yet
+
+Your last 30 days (3 session logs, read on this computer only)
+  Sessions / responses       3 / 6
+  Cost at API list prices    $2.97
+  Prompt-cache hit rate      20.1%
+  Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
+An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
+
+Next: ctxra connect claude
+`,
+  );
+  assert.doesNotMatch(out, /secret plan|private|"s1"|work-a/);
+  assert.deepEqual(fs.readdirSync(CLAUDE_HOME), before);
+});
+
+test('audit --json: counts each response once, also when a resumed session copied it', async () => {
+  const { out } = await cliWithEnv(tempDir(), { CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'audit', '--json');
+  const { claude, costUsd, cacheHitRatio, idleExtraUsd, peakDayUsd, peakDayTokens, ...counts } = JSON.parse(out) as Record<string, any>;
+  assert.deepEqual(claude, { found: false, version: null, baseUrl: 'default' });
+  assert.deepEqual(counts, { days: 30, logFiles: 3, sessions: 3, responses: 6, idleRewrites: 3, activeDays: 2, daysOverCap: 0, cappedTokens: 403_500, suggestedCaps: null });
+  assert.deepEqual([costUsd, cacheHitRatio, idleExtraUsd].map((n: number) => n.toFixed(4)), ['2.9662', '0.2008', '2.0400']);
+});
+
+test('audit: explains itself when there is no log and no client', async () => {
+  const { code, out } = await cli(tempDir(), 'audit');
+  assert.equal(code, 0);
+  assert.match(out, /Claude Code was not found on PATH · not connected/);
+  assert.match(out, /No Claude Code sessions from the last 30 days/);
+  assert.match(out, /Next: ctxra proxy/);
+});
+
+test('audit: tells where Claude Code sends its requests', async () => {
+  const settings = async (text: string, env: Record<string, string> = {}): Promise<string> => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, '.claude'));
+    fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), text);
+    return JSON.parse((await cliWithEnv(dir, env, 'audit', '--json')).out).claude.baseUrl;
+  };
+  const url = (value: string): string => JSON.stringify({ env: { ANTHROPIC_BASE_URL: value } });
+  assert.equal(await settings('{}'), 'default');
+  assert.equal(await settings(url('http://localhost:8787/')), 'proxy');
+  assert.equal(await settings(url('https://gateway.example')), 'other');
+  assert.equal(await settings('{}', { ANTHROPIC_BASE_URL: 'https://gateway.example' }), 'other');
+  assert.equal(await settings(url('http://127.0.0.1:8787'), { ANTHROPIC_BASE_URL: 'https://gateway.example' }), 'proxy');
+  assert.equal(await settings('{ broken'), 'unreadable');
+});
+
+const PROXY_URL = 'http://127.0.0.1:8787';
+
+/** A home folder with these Claude Code settings; null for no settings file. */
+function claudeHome(settings: string | null): { dir: string; file: string; files: () => string[] } {
+  const dir = tempDir();
+  const file = path.join(dir, '.claude', 'settings.json');
+  fs.mkdirSync(path.dirname(file));
+  if (settings !== null) fs.writeFileSync(file, settings, { mode: 0o600 });
+  return { dir, file, files: () => fs.readdirSync(path.dirname(file)).sort() };
+}
+
+test('connect and disconnect: the settings come back byte for byte, also when run twice', async () => {
+  const original = '{\n\t"model": "opus", "env": {},\n\t"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "true"}]}]}\n}';
+  const { dir, file, files } = claudeHome(original);
+  const first = await cli(dir, 'connect', 'claude');
+  assert.equal(first.code, 0);
+  assert.match(first.out, /Undo: ctxra disconnect claude/);
+  assert.doesNotMatch(first.out, /Warning/);
+  const connected = fs.readFileSync(file, 'utf8');
+  const { env, hooks, model } = JSON.parse(connected);
+  assert.deepEqual([model, env, hooks.UserPromptSubmit.length], ['opus', { ANTHROPIC_BASE_URL: PROXY_URL }, 2]);
+  assert.equal(files().length, 2); // the settings and one backup
+
+  assert.match((await cli(dir, 'connect', 'claude')).out, /already connected/);
+  assert.equal(fs.readFileSync(file, 'utf8'), connected);
+  assert.equal(files().length, 2);
+
+  assert.match((await cli(dir, 'disconnect', 'claude')).out, /is back to what it was/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(files(), ['settings.json']);
+  const again = await cli(dir, 'disconnect', 'claude');
+  assert.deepEqual([again.code, fs.readFileSync(file, 'utf8')], [0, original]);
+  assert.match(again.out, /not connected to Ctxra/);
+});
+
+test('disconnect: keeps what the user changed after connecting', async () => {
+  const { dir, file, files } = claudeHome('{"model": "opus"}');
+  await cli(dir, 'connect', 'claude');
+  const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+  settings.model = 'sonnet';
+  settings.env.OTHER = '1';
+  settings.hooks.UserPromptSubmit[0].hooks.push({ type: 'command', command: 'mine' });
+  fs.writeFileSync(file, JSON.stringify(settings));
+  assert.match((await cli(dir, 'disconnect', 'claude')).out, /changed after connecting[^]*still there/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+    model: 'sonnet',
+    env: { OTHER: '1' },
+    hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'mine' }] }] },
+  });
+  assert.equal(files().length, 2);
+});
+
+test('connect: without a settings file, disconnect removes the one it made', async () => {
+  const { dir, files } = claudeHome(null);
+  assert.match((await cli(dir, 'connect', 'claude')).out, /Backup: none/);
+  assert.deepEqual(files(), ['settings.json']);
+  await cli(dir, 'disconnect', 'claude');
+  assert.deepEqual(files(), []);
+});
+
+test('connect: changes nothing when that would not be safe', async () => {
+  const cases: Array<[settings: string, env: Record<string, string>, reason: RegExp]> = [
+    ['{"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}}', {}, /already points to another address/],
+    ['{}', { ANTHROPIC_BASE_URL: 'https://gateway.example' }, /already points to another address/],
+    ['{"env": {"CLAUDE_CODE_USE_BEDROCK": 1}}', {}, /CLAUDE_CODE_USE_BEDROCK is set/],
+    ['{"disableAllHooks": true}', {}, /disableAllHooks/],
+    ['{"hooks": []}', {}, /unexpected structure/],
+    ['[]', {}, /unexpected structure/],
+    ['{ broken', {}, /not valid JSON/],
+    // The config file can come with a cloned project.
+    ['{}', { CTXRA_HOST: 'proxy.example' }, /not an address of this computer/],
+  ];
+  for (const [settings, env, reason] of cases) {
+    const { dir, file, files } = claudeHome(settings);
+    const { code, err } = await cliWithEnv(dir, env, 'connect', 'claude');
+    assert.equal(code, 1, settings);
+    assert.match(err, /^Nothing was changed\. /);
+    assert.match(err, reason);
+    assert.equal(fs.readFileSync(file, 'utf8'), settings);
+    assert.deepEqual(files(), ['settings.json']);
+  }
+  assert.equal((await cli(tempDir(), 'connect')).code, 1);
+});
+
+test('connect: a linked settings file stays a link', async () => {
+  const { dir, file } = claudeHome(null);
+  const real = path.join(dir, 'dotfiles.json');
+  fs.writeFileSync(real, '{}');
+  fs.symlinkSync(real, file);
+  await cli(dir, 'connect', 'claude');
+  assert.match(fs.readFileSync(real, 'utf8'), /ANTHROPIC_BASE_URL/);
+  await cli(dir, 'disconnect', 'claude');
+  assert.ok(fs.lstatSync(file).isSymbolicLink());
+  assert.equal(fs.readFileSync(real, 'utf8'), '{}');
+});
+
+test('connect: the hook stops the prompt while the proxy is off', async () => {
+  const { dir, file } = claudeHome('{}');
+  await cliWithEnv(dir, { CTXRA_PORT: '9' }, 'connect', 'claude');
+  const { command } = JSON.parse(fs.readFileSync(file, 'utf8')).hooks.UserPromptSubmit[0].hooks[0];
+  const { stdout } = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+  const { decision, reason } = JSON.parse(stdout);
+  assert.equal(decision, 'block');
+  assert.match(reason, /ctxra proxy\. .*ctxra disconnect claude/);
+});
+
+test('connect: warns first when the last 30 days were above the caps', async () => {
+  const { dir } = claudeHome(null);
+  fs.cpSync(path.join(CLAUDE_HOME, 'projects'), path.join(dir, '.claude', 'projects'), { recursive: true });
+  const { out } = await cliWithEnv(dir, { CTXRA_DAILY_USD: '0.0001', CTXRA_MONTHLY_USD: '1' }, 'connect', 'claude');
+  assert.match(out, /^Warning: the proxy stops requests above a cap\n  Your caps .*\n  You were above the daily cap on (\d+) of \1 days\.\n  Your last 30 days \(\$2\.97, .*\n  Suggested caps .*\n  To use them: ctxra audit --apply-caps\n/);
+});
+
+test('audit: suggests caps and raises them only when asked', async () => {
+  const dir = tempDir();
+  const config = path.join(dir, '.ctxra', 'config.json');
+  const before = '{"budgets": {"dailyUsd": 1, "monthlyUsd": 400}, "note": "mine"}';
+  fs.mkdirSync(path.dirname(config));
+  fs.writeFileSync(config, before);
+  const env = { CLAUDE_CONFIG_DIR: CLAUDE_HOME };
+
+  const audit = await cliWithEnv(dir, env, 'audit');
+  assert.match(audit.out, / {2}Suggested caps {3}day \$3\.00 or 2\.00M tokens · month \$400\.00 or 40\.00M tokens\n {2}To use them: ctxra audit --apply-caps\n\nNext: /);
+  assert.equal(fs.readFileSync(config, 'utf8'), before);
+
+  const applied = await cliWithEnv(dir, env, 'audit', '--apply-caps');
+  assert.equal(applied.code, 0);
+  assert.match(applied.out, /now {5}day \$3\.00 or/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { budgets: { dailyUsd: 3, monthlyUsd: 400 }, note: 'mine' });
+  assert.match((await cliWithEnv(dir, env, 'audit', '--apply-caps')).out, /Nothing was changed/);
+
+  const none = await cliWithEnv(tempDir(), { ...env, CTXRA_DAILY_USD: '1' }, 'audit', '--apply-caps');
+  assert.equal(none.code, 1);
+  assert.match(none.err, /Run "ctxra init" first/);
 });

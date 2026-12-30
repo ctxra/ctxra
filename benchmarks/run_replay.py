@@ -12,6 +12,10 @@ Where the token numbers come from:
   scripted session   simulated from text sizes and a simple prompt-cache model
   Claude Code logs   the usage the provider really reported, replayed as recorded
 
+  python3 benchmarks/run_replay.py --handoff [--until <ISO time>] ~/.claude/projects/<folder> ...
+                     compares coming back after 60+ idle minutes with a new session
+                     from the packet `ctxra handoff auto` really writes at that point
+
 Text from your logs is replaced by filler of the same length before anything is
 sent, so prompts, code and secrets stay inside this process. Equal texts get equal
 filler, so repeats stay repeats. Only totals are printed. Python 3.9+, no packages.
@@ -32,7 +36,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -283,7 +287,7 @@ def replay(requests, binary, repeat):
     try:
         for _ in range(repeat):
             folder = tempfile.mkdtemp(prefix="ctxra-replay-")
-            subprocess.run([*binary, "init"], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([*binary, "init"], cwd=folder, check=True, stdout=subprocess.DEVNULL, env={**os.environ, "HOME": folder, "CLAUDE_CONFIG_DIR": folder})
             prices = json.loads(Path(folder, ".ctxra", "config.json").read_text())["prices"]
             process, proxy_port = start_proxy(binary, folder, upstream_port)
             try:
@@ -395,17 +399,135 @@ def merge(results):
     return total
 
 
+# ------------------------------------------------------- coming back late
+
+IDLE_SECONDS = 3600  # the longest prompt-cache lifetime
+MIN_EXTRA_USD = 1.0  # the guard's default
+WARM_UP_REQUESTS = 10
+
+
+def parse_time(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def prompt_tokens(usage):
+    return sum(usage.get(field, 0) or 0 for field in USAGE_FIELDS if field != "output_tokens")
+
+
+def write_usage(tokens, hour_share=1.0):
+    """A prompt written to the cache; by default all of it for 1 hour, the dearest way to send it."""
+    return {"cache_creation_input_tokens": tokens, "cache_creation": {"ephemeral_1h_input_tokens": tokens * hour_share}}
+
+
+def read_responses(path, seen, until):
+    """The billed responses of one log as (line number, time, model, usage, copied), and the lines of compactions."""
+    found, compactions = {}, []
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for number, line in enumerate(log):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+                compactions.append(number)
+            message = row.get("message")
+            if row.get("type") != "assistant" or row.get("isSidechain") or not isinstance(message, dict):
+                continue
+            ident, usage = message.get("id"), message.get("usage")
+            if not usage or message.get("model") == "<synthetic>" or parse_time(row["timestamp"]) > until:
+                continue
+            at = found.get(ident, (number, parse_time(row["timestamp"])))[:2]
+            # The last copy has the final output count. A resumed session copies its history from another log.
+            found[ident] = (*at, message["model"], usage, ident in seen)
+    seen.update(found)
+    return sorted(found.values(), key=lambda response: response[0]), compactions
+
+
+def late_returns(responses, compactions, prices):
+    """(line, model, cost of the rewrite) of requests that wrote their old context to the cache again."""
+    for before, now in zip(responses, responses[1:]):
+        if now[4] or now[1] - before[1] <= IDLE_SECONDS or any(before[0] < line < now[0] for line in compactions):
+            continue
+        usage = now[3]
+        tokens = min(usage.get("cache_creation_input_tokens", 0) or 0,
+                     max(0, prompt_tokens(before[3]) - (usage.get("cache_read_input_tokens", 0) or 0)))
+        hour = (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens", 0)
+        rewrite = cost_usd(prices, now[2], write_usage(tokens, hour / max(1, usage.get("cache_creation_input_tokens", 0) or 0)))
+        extra = rewrite - cost_usd(prices, now[2], {"cache_read_input_tokens": tokens})
+        if extra >= MIN_EXTRA_USD:
+            yield now[0], now[2], rewrite
+
+
+def packet_tokens(binary, path, line, folder):
+    """Size of the packet `ctxra handoff auto` writes from the log as it was at `line`."""
+    cut = Path(folder, "session.jsonl")
+    with open(path, encoding="utf-8", errors="replace") as log, open(cut, "w", encoding="utf-8") as out:
+        out.writelines(text for number, text in enumerate(log) if number < line)
+    run = subprocess.run([*binary, "handoff", "auto", "--session", str(cut), "--format", "json"],
+                         cwd=folder, capture_output=True, text=True)
+    return json.loads(run.stdout)["tokenBudget"]["used"] if run.returncode == 0 else None
+
+
+def compare_handoff(folders, binary, prices, until):
+    seen, returns, starts, warm_ups = set(), [], [], []
+    for path in sorted(log for folder in folders for log in Path(folder).expanduser().glob("*.jsonl")):
+        responses, compactions = read_responses(path, seen, until)
+        returns += [(path, *found) for found in late_returns(responses, compactions, prices)]
+        if responses and not responses[0][4]:
+            starts.append(prompt_tokens(responses[0][3]))
+            if len(responses) >= WARM_UP_REQUESTS:
+                warm_ups.append([response[3] for response in responses[1:WARM_UP_REQUESTS]])
+    if not returns or not warm_ups:
+        raise SystemExit("No expensive late return, or no session long enough to compare with, in these logs.")
+    start = statistics.median(starts)
+    sizes, old, first, typical, high = [], 0.0, 0.0, 0.0, 0.0
+    with tempfile.TemporaryDirectory() as folder:
+        for path, line, model, rewrite in returns:
+            size = packet_tokens(binary, path, line, folder)
+            if size is None:
+                raise SystemExit("`ctxra handoff auto` failed on one of the logs.")
+            sizes.append(size)
+            old += rewrite
+            first += cost_usd(prices, model, write_usage(start + size))
+            costs = [sum(cost_usd(prices, model, usage) for usage in session) for session in warm_ups]
+            typical += percentile(costs, 0.5)
+            high += percentile(costs, 0.75)
+    usd = lambda n: f"${n:,.2f}"
+    against = lambda n: f"{usd(old - n)} less" if n <= old else f"{usd(n - old)} more"
+    print("\n".join([
+        "### Coming back late: continue, or `ctxra handoff auto` and a new session\n",
+        table(["Condition", "Value"], [
+            [f"Returns after 60+ idle minutes that cost ${MIN_EXTRA_USD:.0f}+ extra", str(len(returns))],
+            ["Model calls to write the packets", "0"],
+            ["Packet size, really written from each log", f"median {statistics.median(sizes):,.0f} tokens, max {max(sizes):,}"],
+            ["First request of a new session in these logs", f"median {start:,.0f} tokens"],
+            [f"New sessions with {WARM_UP_REQUESTS}+ requests, used for the warm-up cost", str(len(warm_ups))]]),
+        table(["", "Cost at API list prices", "Against continuing"], [
+            ["Continue: write the old context to the cache again (recorded)", usd(old), ""],
+            ["New session: first request with the packet", usd(first), against(first)],
+            [f"... and a typical warm-up: requests 2 to {WARM_UP_REQUESTS} of a new session, median", usd(first + typical), against(first + typical)],
+            ["... and an expensive warm-up, 75th percentile", usd(first + high), against(first + high)]]),
+    ]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--scenario", default=str(ROOT / "benchmarks" / "scenarios" / "coding-agent.json"))
     parser.add_argument("--claude-log", nargs="+", metavar="FILE", help="Claude Code session logs to replay instead (1 to 5 is plenty)")
+    parser.add_argument("--handoff", nargs="+", metavar="FOLDER", help="log folders: compare late returns with `ctxra handoff auto`")
+    parser.add_argument("--until", help="with --handoff: ignore responses after this ISO time")
     parser.add_argument("--proxy", default=str(ROOT / "engine" / "target" / "release" / "ctxra"), help="ctxra binary, or dist/cli.js")
     parser.add_argument("--repeat", type=int, default=3, help="passes over each session (default 3)")
     args = parser.parse_args()
     binary = ["node", os.path.abspath(args.proxy)] if args.proxy.endswith(".js") else [os.path.abspath(args.proxy)]
     if not Path(binary[-1]).exists():
         raise SystemExit(f"{binary[-1]} not found. Build it first: cargo build --release --manifest-path engine/Cargo.toml")
-    if args.claude_log:
+    if args.handoff:
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run([*binary, "init"], cwd=folder, check=True, capture_output=True, env={**os.environ, "HOME": folder, "CLAUDE_CONFIG_DIR": folder})
+            prices = json.loads(Path(folder, ".ctxra", "config.json").read_text())["prices"]
+        compare_handoff(args.handoff, binary, prices, parse_time(args.until) if args.until else float("inf"))
+    elif args.claude_log:
         sessions = [s for s in map(load_claude_log, args.claude_log) if s]
         if not sessions:
             raise SystemExit("No responses found in these logs.")

@@ -14,7 +14,7 @@ Ctxra is one product with two layers, and the line between them is drawn on day 
 | Loop guard (request hash + last-step hash) | Prevents waste before it happens; the implementation is a hundred lines, not a moat. |
 | Prompt-cache hit rate and duplicate-context metrics | These are the numbers that prove the product works. They must be verifiable locally. |
 | Handoff packet format, validation, JSONL store | The format is the wedge: shared by every agent, reviewable in git, no server required. |
-| Regex secret masking + `SecretGuard` interface | Baseline safety should never be paywalled. |
+| Regex secret masking, request check (`off` / `warn` / `block`) with a local audit log, `SecretGuard` interface | Baseline safety should never be paywalled. |
 | `/metrics` JSON and Prometheus exposition | Self-hosted observability, zero lock-in. |
 | Ledger file format (append-only JSONL, metadata only) | Your data stays yours and stays portable. |
 

@@ -32,7 +32,7 @@ one codegen unit, symbol stripping, and `panic = "abort"`.
 ./target/release/ctxra proxy     # 127.0.0.1:8787
 
 # in another terminal
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+./target/release/ctxra connect claude     # undo: ctxra disconnect claude
 claude "refactor the parser"     # metered, guarded, and blocked at the caps
 
 ./target/release/ctxra metrics             # live proxy report, or the local ledger offline
@@ -50,9 +50,13 @@ claude "refactor the parser"     # metered, guarded, and blocked at the caps
 | Command | Options |
 | --- | --- |
 | `init` | `--force`, `--config <path>` |
+| `audit` | `--json`, `--apply-caps`, `--config <path>` |
+| `connect claude` | `--config <path>` |
+| `disconnect claude` | |
 | `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--quiet` |
 | `metrics` | `--url`, `--json`, `--prometheus`, `--timeout`, `--config`, `--data-dir` |
 | `handoff create` | `--file`, `--goal`, `--from`, `--to`, `--project`, `--limit`, `--format md\|json`, `--allow-over-budget`, `--no-redact`, `--data-dir`, `--config` |
+| `handoff auto` | `--session <latest\|id\|file.jsonl>`, and the options of `handoff create` except `--file` |
 | `handoff show` | `[id\|latest]`, `--format md\|json`, `--out <file>`, `--data-dir`, `--config` |
 | `handoff list` | `--limit`, `--json`, `--data-dir`, `--config` |
 | `handoff validate` | `<file>`, `--json` |
@@ -93,6 +97,7 @@ engine/
     finops.rs         loop guard, budget verdicts, cache/duplication metrics, JSONL ledger
     handoff.rs        handoff/v1 schema, create/validate, Markdown/JSON rendering
     handoff_store.rs  append-only handoffs.jsonl store
+    request_guard.rs  credential check of every request (off / warn / block) and its audit log
     secret_guard.rs   11 regex credential families, redact/restore, deep JSON masking
     proxy.rs          axum router, metered forwarding, SSE metering, Prometheus
     cli.rs            clap CLI (init, proxy, metrics, handoff …)
@@ -177,7 +182,7 @@ TypeScript proxy keep working unchanged.
   rendered without `.0` like `JSON.stringify`.
 - **Day / month caps** reset at local midnight / local month start (`chrono::Local`), as
   in the TypeScript build.
-- **Secret guard** uses `fancy-regex` for the JavaScript-style patterns; the URL rule
+- **Secret guard** uses the `regex` crate, whose search time grows linearly with the text; the URL rule
   consumes the trailing `@` instead of using a lookahead, which yields the same matches
   and the same replacement text.
 - **The ledger never stores prompt or response text** — only hashes, token counts, costs,

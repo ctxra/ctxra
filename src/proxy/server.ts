@@ -15,6 +15,7 @@ import {
   type RecordOptions,
 } from '../core/finops.js';
 import { TokenCounter, canonicalJson, estimateTokens, isRecord, shortHash } from '../core/tokens.js';
+import { RequestSecretGuard, secretBlockMessage } from './request-guard.js';
 
 /** POST endpoints whose JSON bodies/responses are metered and guarded. */
 export const METERED_PATHS: ReadonlySet<string> = new Set(['/v1/messages', '/v1/chat/completions', '/v1/responses']);
@@ -71,12 +72,21 @@ export interface ProxyErrorLog {
   message: string;
 }
 
-export type ProxyLogEvent = ProxyRequestLog | ProxyErrorLog;
+/** Credentials found in a request, reported once per session. */
+export interface ProxySecretLog {
+  type: 'secret';
+  path: string;
+  action: 'warn' | 'block';
+  rules: string[];
+}
+
+export type ProxyLogEvent = ProxyRequestLog | ProxyErrorLog | ProxySecretLog;
 export type ProxyLogger = (event: ProxyLogEvent) => void;
 
 export function formatLogEvent(event: ProxyLogEvent): string {
   const ts = new Date().toISOString();
   if (event.type === 'error') return `[${ts}] upstream error ${event.path}: ${event.message}`;
+  if (event.type === 'secret') return `[${ts}] secret guard ${event.path} (${event.action}): ${event.rules.join(',')}`;
   const parts: string[] = [`[${ts}] ${event.method} ${event.path} → ${event.status} (${event.action})`];
   if (event.model) parts.push(`model=${event.model}`);
   if (event.tokens !== undefined) parts.push(`tokens=${event.tokens}`);
@@ -118,6 +128,7 @@ class HttpError extends Error {
 }
 
 interface HandlerContext {
+  secrets: RequestSecretGuard;
   config: CtxraConfig;
   engine: FinOpsEngine;
   logger: ProxyLogger;
@@ -410,6 +421,11 @@ export function renderPrometheus(snap: FinOpsSnapshot): string {
   return `${lines.join('\n')}\n`;
 }
 
+function renderSecretCounts(secrets: RequestSecretGuard): string {
+  const name = 'ctxra_secret_requests_total';
+  return `# HELP ${name} Requests in which a credential was found.\n# TYPE ${name} counter\n${name}{action="warn"} ${secrets.warned}\n${name}{action="block"} ${secrets.blocked}\n`;
+}
+
 export function buildProxyHandler(options: ProxyServerOptions): {
   handler: http.RequestListener;
   engine: FinOpsEngine;
@@ -438,6 +454,9 @@ export function buildProxyHandler(options: ProxyServerOptions): {
     logger,
     now,
     startedAt,
+    secrets: new RequestSecretGuard(config.secretGuard.mode, engine.dataDir, (error, context) => {
+      logger({ type: 'error', path: context, message: error instanceof Error ? error.message : String(error) });
+    }),
     upstreamBase: upstream.base,
     upstreamDisplay: upstream.display,
   };
@@ -525,7 +544,7 @@ function handleMetrics(res: ServerResponse, parsed: URL, ctx: HandlerContext): v
   const format = parsed.searchParams.get('format') ?? 'json';
   const snap = ctx.engine.snapshot();
   if (format === 'prometheus' || format === 'prom') {
-    const text = renderPrometheus(snap);
+    const text = renderPrometheus(snap) + renderSecretCounts(ctx.secrets);
     res.writeHead(200, {
       'content-type': 'text/plain; version=0.0.4; charset=utf-8',
       'content-length': String(Buffer.byteLength(text)),
@@ -538,6 +557,7 @@ function handleMetrics(res: ServerResponse, parsed: URL, ctx: HandlerContext): v
     200,
     {
       ...snap,
+      secretGuard: { mode: ctx.secrets.mode, warned: ctx.secrets.warned, blocked: ctx.secrets.blocked },
       proxy: {
         uptimeSeconds: Math.round(((ctx.now() - ctx.startedAt) / 1000) * 10) / 10,
         upstream: ctx.upstreamDisplay,
@@ -555,6 +575,26 @@ function callerOf(headers: IncomingHttpHeaders): Caller {
     sessionId: cleanId(headers['x-claude-code-session-id']) ?? cleanId(headers['session-id']),
     agentId: cleanId(headers['x-claude-code-agent-id']),
   };
+}
+
+/**
+ * Checks a request for credentials. Returns true when the request was answered here
+ * and must not reach the provider. A warning goes into a header of the answer.
+ */
+function stopForSecrets(req: IncomingMessage, res: ServerResponse, parsed: URL, body: unknown, ctx: HandlerContext): boolean {
+  const secrets = ctx.secrets.check(body, callerOf(req.headers).sessionId, ctx.now());
+  if (secrets === null) return false;
+  const { action, rules, count } = secrets;
+  if (secrets.isNew) ctx.logger({ type: 'secret', path: parsed.pathname, action, rules });
+  res.setHeader('x-ctxra-secret-guard', `${action}; count=${count}; rules=${rules.join(',')}`);
+  if (action === 'warn') return false;
+  // Agents do not retry a 403 with this header, so the message reaches the user at once.
+  sendJson(res, 403, errorBody('ctxra_secret_blocked', secretBlockMessage(rules)), {
+    'x-ctxra-action': 'block',
+    'x-ctxra-reasons': 'secret_detected',
+    'x-should-retry': 'false',
+  });
+  return true;
 }
 
 async function handleMetered(
@@ -583,6 +623,7 @@ async function handleMetered(
     return;
   }
 
+  if (stopForSecrets(req, res, parsed, body, ctx)) return;
   const decision = ctx.engine.preflight(body, callerOf(req.headers));
 
   if (decision.action === 'block') {
@@ -610,7 +651,7 @@ async function handleMetered(
 
     const isLoop = blockedBy.some((code) => code.startsWith('loop_'));
     if (paused) {
-      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff create). Asking this session to write the packet costs the same as continuing.`;
+      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff auto --session ${decision.caller.sessionId}). Asking this session to write the packet costs the same as continuing.`;
       sendJson(res, status, errorBody('ctxra_paused', message, { reasons: decision.reasons }), {
         ...actionHeadersOf(decision),
         'x-should-retry': 'false',
@@ -833,6 +874,16 @@ async function handlePassthrough(
       return;
     }
     throw error;
+  }
+
+  if (ctx.secrets.mode !== 'off' && raw.length > 0) {
+    let body: unknown = raw.toString('utf8');
+    try {
+      body = JSON.parse(body as string);
+    } catch {
+      // not JSON: check the text as it is
+    }
+    if (stopForSecrets(req, res, parsed, body, ctx)) return;
   }
 
   const target = new URL(`${ctx.upstreamBase}${parsed.pathname}${parsed.search}`);

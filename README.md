@@ -44,12 +44,13 @@ macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the 
 ## Run
 
 ```bash
-ctxra init                                            # caps and prices in .ctxra/config.json
+ctxra init                                            # caps and prices, and what your last 30 days cost
 ctxra proxy &                                         # listens on 127.0.0.1:8787
-ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude       # work as usual, then: ctxra metrics
+ctxra connect claude                                  # once; undo with: ctxra disconnect claude
+claude                                                # work as usual, then: ctxra metrics
 ```
 
-- **No cloud, no account, no telemetry.** Everything is a local file, and prompts are never stored.
+- **No cloud, no account, no telemetry.** Everything is a local file, and the proxy never stores prompts. A handoff packet does hold text you hand over, with secrets masked, in `.ctxra/handoffs.jsonl`.
 - **Works with agents that let you set the API address.** Tested with Claude Code 2.1.358. It speaks Anthropic Messages, OpenAI Chat Completions and OpenAI Responses.
 - **Apache-2.0 core.** Team features are a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
 
@@ -151,7 +152,23 @@ The ledger is append-only JSONL: token counts, cost, outcome, `usageEstimated`, 
 
 ### B — Secret guard (`src/core/secret-guard.ts`)
 
-v0.1 ships the open-source hook, not the enterprise engine: `scan` / `redact` / `restore` over a default pattern set (Anthropic, OpenAI, GitHub, AWS, Google, Slack tokens, JWTs, Bearer headers, PEM private keys, `.env` values, URL-embedded passwords). Handoff packets are redacted before they are written to disk. The Scale plan swaps the implementation behind the same interface (entropy scoring, org policies, managed vault).
+The proxy can check every request for credentials before it leaves your computer. It is **off by default**; turn it on in `.ctxra/config.json`:
+
+```json
+{ "secretGuard": { "mode": "warn" } }
+```
+
+| Mode | What happens when a request contains a credential |
+| --- | --- |
+| `off` | Nothing is checked |
+| `warn` | The request goes through unchanged. The answer carries `x-ctxra-secret-guard`, and the proxy log names the rule |
+| `block` | A request with a clearly recognizable key (Anthropic, OpenAI, GitHub, AWS, Google, Slack, PEM private key) gets a `403` and never reaches the provider. Looser rules (JWT, Bearer, `.env` values, passwords in URLs) also match harmless text, so they only warn |
+
+- **A blocked conversation stays blocked,** because agents send the whole conversation with every request. Go back to before the secret with `/rewind`, or start a new session.
+- **The audit log never holds the secret.** `.ctxra/security-audit.jsonl` gets the time, action, rule, session id and an 8-digit hash, once per session. The hash is mixed with a random value kept in `.ctxra/secret-guard.salt`, so a short password cannot be guessed from it.
+- **Not found:** personal data such as emails and phone numbers, secrets in an unknown format, a password that is only recognizable by its JSON key (`{"password": "..."}`), and text inside images or encoded files. The guard lowers the risk; it does not replace keeping secrets out of the project.
+
+The same rules mask handoff packets. The open-source module offers `scan` / `redact` / `restore` over a default pattern set (Anthropic, OpenAI, GitHub, AWS, Google, Slack tokens, JWTs, Bearer headers, PEM private keys, `.env` values, URL-embedded passwords). Handoff packets are redacted before they are written to disk. The Scale plan swaps the implementation behind the same interface (entropy scoring, org policies, managed vault).
 
 ### C — Handoff packets (`src/core/handoff.ts`)
 
@@ -178,10 +195,13 @@ A fixed schema instead of a wall of chat history:
 ## CLI
 
 ```
-ctxra init                                   create .ctxra/config.json
+ctxra init                                   create .ctxra/config.json and sum up your last 30 days
+ctxra connect claude                         send Claude Code through the proxy; undo: ctxra disconnect claude
+ctxra audit [--json] [--apply-caps]          what your Claude Code sessions cost in the last 30 days, and caps that fit them
 ctxra proxy [--port 8787] [--upstream URL]   run the metering proxy
 ctxra metrics [--json|--prometheus]          live proxy metrics, or the local ledger
 ctxra handoff create|show|list|validate      handoff packets
+ctxra handoff auto                           draft one from a Claude Code session log, without a model
 ```
 
 `ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--data-dir`, `--quiet`.
@@ -206,7 +226,7 @@ Claude's prompt cache lives for one hour (or five minutes). Continue a large ses
 - The first late request gets `x-ctxra-action: warn`, a log line and the header above. **Claude Code does not show response headers,** so look at the log or `ctxra metrics`.
 - Set `"idleGuard": { "pauseOnExpired": true }` to be asked in the agent itself: the first late request is stopped once with a message that shows the cost, and sending again continues. Nothing is dropped or rewritten.
 
-To start fresh instead, write the packet yourself with `ctxra handoff create`. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) has the simulated upper limit.
+To start fresh instead, draft the packet with `ctxra handoff auto` in the project folder (or `--session <id>` from `ctxra metrics`). It copies the title, last request, last reply, edited files, last commands and unresolved tool failures from the Claude Code log on your computer, without calling a model. The log does not list decisions or files changed by shell commands, so read the packet and add those before you paste it. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) compares both choices on real logs, with what is still unknown.
 
 ## Configuration
 
@@ -219,6 +239,7 @@ To start fresh instead, write the packet yourself with `ctxra handoff create`. A
   "budgets": { "dailyTokens": 2000000, "monthlyTokens": 40000000, "dailyUsd": 25, "monthlyUsd": 400, "warnRatio": 0.8 },
   "loopGuard": { "enabled": true, "windowSize": 64, "ttlMs": 600000, "repeatThreshold": 3, "blockThreshold": 5, "minStepChars": 24 },
   "idleGuard": { "enabled": true, "warnAfterMinutes": 50, "minExtraUsd": 1, "pauseOnExpired": false },
+  "secretGuard": { "mode": "off" },
   "prices": {
     "claude-sonnet-4-5": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 },
     "default": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 }
@@ -257,7 +278,7 @@ Layout: `src/core/` (config, tokens, finops, handoff, handoff-store, secret-guar
 | --- | --- | --- |
 | Local proxy, budget caps, loop guard, cache/duplication metrics | ✅ | ✅ |
 | Handoff packets + JSONL store | ✅ | ✅ |
-| Basic regex secret masking | ✅ | ✅ |
+| Basic regex secret masking and request check | ✅ | ✅ |
 | `PolicyGate` / `SecretGuard` interfaces | ✅ | ✅ |
 | Multi-user team sync, shared dashboards | — | ✅ |
 | RBAC, default-deny tool gates, per-agent quotas | — | ✅ |
@@ -268,7 +289,7 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 
 ## Roadmap
 
-- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret-mask hook.
+- **v0.1 (this release)** — local proxy, FinOps engine, loop guard, idle-cache guard, handoff packets, secret guard. See [`CHANGELOG.md`](CHANGELOG.md).
 - **v0.2** — MCP memory server (`memory_write` / `memory_search` / `decision_log`) sharing one store with the proxy.
 - **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.

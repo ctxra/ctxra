@@ -79,6 +79,14 @@ export interface IdleGuardSettings {
   pauseOnExpired: boolean;
 }
 
+export const SECRET_GUARD_MODES = ['off', 'warn', 'block'] as const;
+export type SecretGuardMode = (typeof SECRET_GUARD_MODES)[number];
+
+export interface SecretGuardSettings {
+  /** `warn` reports credentials found in requests; `block` also stops requests with a clearly recognizable key. */
+  mode: SecretGuardMode;
+}
+
 export interface CtxraConfig {
   version: number;
   /** Directory (relative to the working dir, or absolute) holding usage.jsonl and handoffs.jsonl. */
@@ -87,6 +95,7 @@ export interface CtxraConfig {
   budgets: BudgetCaps;
   loopGuard: LoopGuardSettings;
   idleGuard: IdleGuardSettings;
+  secretGuard: SecretGuardSettings;
   /** Model price table keyed by model id or longest-prefix key; `default` is the fallback. */
   prices: Record<string, ModelPrice>;
 }
@@ -97,6 +106,7 @@ export interface ConfigOverrides {
   budgets?: Partial<BudgetCaps>;
   loopGuard?: Partial<LoopGuardSettings>;
   idleGuard?: Partial<IdleGuardSettings>;
+  secretGuard?: Partial<SecretGuardSettings>;
   prices?: Record<string, Partial<ModelPrice>>;
 }
 
@@ -144,6 +154,7 @@ export function defaultConfig(): CtxraConfig {
       minExtraUsd: 1,
       pauseOnExpired: false,
     },
+    secretGuard: { mode: 'off' },
     // Published standard rates of 2026-12-30: platform.claude.com and developers.openai.com pricing pages.
     prices: {
       'claude-fable-5-2': price(8, 40, 0.2, 10),
@@ -295,6 +306,16 @@ export function mergeConfig(base: CtxraConfig, patch: unknown, source = 'config'
     }
     for (const field of ['warnAfterMinutes', 'minExtraUsd'] as const) {
       if (g[field] !== undefined) out.idleGuard[field] = numberField(g[field], `${source}: idleGuard.${field}`, { min: 0 });
+    }
+  }
+
+  if (patch.secretGuard !== undefined) {
+    if (!isRecord(patch.secretGuard)) throw new Error(`${source}: secretGuard must be an object`);
+    const { mode } = patch.secretGuard;
+    if (mode !== undefined) {
+      const known = SECRET_GUARD_MODES.find((name) => name === mode);
+      if (known === undefined) throw new Error(`${source}: secretGuard.mode must be "off", "warn" or "block"`);
+      out.secretGuard.mode = known;
     }
   }
 
