@@ -11,7 +11,7 @@ import {
   type ConfigOverrides,
   type LoadedConfig,
 } from './core/config.js';
-import { FinOpsEngine, type FinOpsSnapshot } from './core/finops.js';
+import { FinOpsEngine, MAIN_AGENT, type FinOpsSnapshot } from './core/finops.js';
 import {
   DEFAULT_HANDOFF_TOKEN_BUDGET,
   createHandoffPacket,
@@ -360,6 +360,8 @@ Options:
 /*                                   metrics                                  */
 /* -------------------------------------------------------------------------- */
 
+const MAX_SESSIONS_SHOWN = 5;
+
 export function formatMetricsReport(
   snap: FinOpsSnapshot,
   opts: { source: 'proxy' | 'ledger'; endpoint: string },
@@ -415,6 +417,21 @@ export function formatMetricsReport(
         `    ${model.padEnd(24)} ${usageByModel.requests} req · ${fmtTokens(usageByModel.tokens)} tok · ${fmtUsd(usageByModel.costUsd)}`,
       );
     }
+    lines.push('');
+  }
+  // An older proxy does not report sessions.
+  const sessions = Object.entries(snap.bySession ?? {}).sort((a, b) => (a[1].lastAt < b[1].lastAt ? 1 : a[1].lastAt > b[1].lastAt ? -1 : 0));
+  if (sessions.length > 0) {
+    lines.push('  By session (latest first)');
+    for (const [id, session] of sessions.slice(0, MAX_SESSIONS_SHOWN)) {
+      lines.push(`    ${id.padEnd(36)} ${session.requests} req · ${fmtTokens(session.tokens)} tok · ${fmtUsd(session.costUsd)}`);
+      const subagents = Object.entries(session.agents).filter(([agent]) => agent !== MAIN_AGENT);
+      if (subagents.length > 0) {
+        const cost = subagents.reduce((sum, [, usage]) => sum + usage.costUsd, 0);
+        lines.push(`      of which ${subagents.length} subagent(s): ${fmtUsd(cost)}`);
+      }
+    }
+    if (sessions.length > MAX_SESSIONS_SHOWN) lines.push(`    … ${sessions.length - MAX_SESSIONS_SHOWN} more with --json`);
     lines.push('');
   }
   lines.push(`  Pricing       ${snap.pricing.note}`);

@@ -236,6 +236,23 @@ function scriptedStream(chunks: string[], hang = false): Record<string, unknown>
 
 const sse = (payload: unknown): string => `data: ${JSON.stringify(payload)}\n\n`;
 
+test('session and agent headers: split the spend and still reach upstream', async () => {
+  const { proxy, upstream } = await startHarness();
+  const send = async (headers: Record<string, string>): Promise<void> => {
+    const init = { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(messageBody()) };
+    await (await fetch(`${proxy.url}/v1/messages`, init)).text();
+  };
+  await send({ 'x-claude-code-session-id': 'claude-1' });
+  await send({ 'x-claude-code-session-id': 'claude-1', 'x-claude-code-agent-id': 'agent-1' });
+  await send({ 'session-id': 'codex-1' });
+  await send({ 'session-id': 'not an id' });
+
+  const { bySession } = proxy.engine.snapshot();
+  assert.deepEqual(Object.keys(bySession).sort(), ['claude-1', 'codex-1', 'unattributed']);
+  assert.deepEqual(Object.keys(bySession['claude-1']?.agents ?? {}), ['main', 'agent-1']);
+  assert.equal(upstream.hits[0]?.headers['x-claude-code-session-id'], 'claude-1');
+});
+
 test('stream without usage: charged from an estimate and marked as one', async () => {
   const { proxy, dataDir } = await startHarness();
   const chunks = [sse({ choices: [{ delta: { content: 'a'.repeat(400) } }] }), 'data: [DONE]\n\n'];

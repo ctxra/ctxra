@@ -4,7 +4,7 @@ use crate::config::{
     default_config, default_config_path, load_config, CtxraConfig, LoadConfigOptions, LoadedConfig,
     CTXRA_VERSION,
 };
-use crate::finops::{FinOpsEngine, FinOpsEngineOptions, FinOpsSnapshot};
+use crate::finops::{FinOpsEngine, FinOpsEngineOptions, FinOpsSnapshot, MAIN_AGENT};
 use crate::handoff::{
     create_handoff_packet_with_options, handoff_to_json, handoff_to_markdown,
     validate_handoff_packet, HandoffCreateOptions, DEFAULT_HANDOFF_TOKEN_BUDGET,
@@ -650,6 +650,8 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
 /*                                   metrics                                  */
 /* -------------------------------------------------------------------------- */
 
+const MAX_SESSIONS_SHOWN: usize = 5;
+
 pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     let usage = &snap.budget.usage;
@@ -760,6 +762,37 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
                 usage_by_model.requests,
                 fmt_tokens(usage_by_model.tokens),
                 fmt_usd(usage_by_model.cost_usd)
+            ));
+        }
+        lines.push(String::new());
+    }
+    let mut sessions: Vec<(&String, &crate::finops::SessionUsage)> =
+        snap.by_session.iter().collect();
+    sessions.sort_by(|a, b| b.1.last_at.cmp(&a.1.last_at));
+    if !sessions.is_empty() {
+        lines.push("  By session (latest first)".to_string());
+        for (id, session) in sessions.iter().take(MAX_SESSIONS_SHOWN) {
+            lines.push(format!(
+                "    {} {} req · {} tok · {}",
+                pad_end(id, 36),
+                session.total.requests,
+                fmt_tokens(session.total.tokens),
+                fmt_usd(session.total.cost_usd)
+            ));
+            let subagents = session.agents.iter().filter(|(id, _)| *id != MAIN_AGENT);
+            let costs: Vec<f64> = subagents.map(|(_, usage)| usage.cost_usd).collect();
+            if !costs.is_empty() {
+                lines.push(format!(
+                    "      of which {} subagent(s): {}",
+                    costs.len(),
+                    fmt_usd(costs.iter().sum())
+                ));
+            }
+        }
+        if sessions.len() > MAX_SESSIONS_SHOWN {
+            lines.push(format!(
+                "    … {} more with --json",
+                sessions.len() - MAX_SESSIONS_SHOWN
             ));
         }
         lines.push(String::new());

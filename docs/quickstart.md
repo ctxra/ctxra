@@ -67,6 +67,10 @@ Ctxra metrics · live proxy http://127.0.0.1:8787
   Cache         reported 65.2% (read 114.7k · write 0) · estimated 41.0% from repeated prefixes
   Duplication   22.1k prefix tokens resent in 3 request(s) (12.0% of 184.3k prefix tokens)
   Loop guard    2 detected · 1 warned · 1 blocked
+
+  By session (latest first)
+    0f3c1a52-6d0e-4b8e-9d57-2b7f1f0c9a11 9 req · 150.1k tok · $0.78
+      of which 2 subagent(s): $0.21
 ```
 
 `--json` for scripts, `--prometheus` for scraping. While the proxy is not running, `ctxra metrics` reads the local ledger instead.

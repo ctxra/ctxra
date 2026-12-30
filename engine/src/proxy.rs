@@ -3,8 +3,8 @@
 
 use crate::config::{CtxraConfig, CTXRA_VERSION};
 use crate::finops::{
-    normalize_usage, Action, DecisionReason, FinOpsEngine, FinOpsEngineOptions, FinOpsSnapshot,
-    NormalizedUsage, PreflightResult, RecordOptions, RecordOutcome,
+    clean_id, normalize_usage, Action, Caller, DecisionReason, FinOpsEngine, FinOpsEngineOptions,
+    FinOpsSnapshot, NormalizedUsage, PreflightResult, RecordOptions, RecordOutcome,
 };
 use crate::tokens::{canonical_json, estimate_tokens, js_f64_string, short_hash, TokenCounter};
 use crate::util::{iso_string, now_ms};
@@ -809,6 +809,15 @@ fn action_headers(decision: &PreflightResult) -> Vec<(String, String)> {
     headers
 }
 
+/// Claude Code sends the first two headers; Codex sends `session-id`.
+fn caller_of(headers: &HeaderMap) -> Caller {
+    let id = |name: &str| clean_id(headers.get(name).and_then(|v| v.to_str().ok()));
+    Caller {
+        session_id: id("x-claude-code-session-id").or_else(|| id("session-id")),
+        agent_id: id("x-claude-code-agent-id"),
+    }
+}
+
 async fn handle_metered(
     state: ProxyState,
     req: Request<Body>,
@@ -850,7 +859,9 @@ async fn handle_metered(
         }
     };
 
-    let decision = state.engine.preflight(&parsed);
+    let decision = state
+        .engine
+        .preflight_from(&parsed, caller_of(&parts.headers));
     tracing::debug!(
         path = %path,
         action = decision.action.as_str(),

@@ -352,7 +352,20 @@ export interface BudgetCheck {
   ratios: BudgetRatios;
 }
 
+/** Who sent a request, from the ids agents put in their request headers. Never derived from the prompt. */
+export interface Caller {
+  sessionId: string | null;
+  /** Subagent id; null for the session's main agent. */
+  agentId: string | null;
+}
+
+/** An id as agents send it (a UUID or a short name). Anything else is dropped, so free text cannot reach the ledger. */
+export function cleanId(value: unknown): string | null {
+  return typeof value === 'string' && /^[A-Za-z0-9._:@-]{1,128}$/.test(value) ? value : null;
+}
+
 export interface PreflightResult {
+  caller: Caller;
   action: Action;
   reasons: DecisionReason[];
   features: RequestFeatures;
@@ -380,6 +393,10 @@ export interface UsageRecord {
   dayKey: string;
   monthKey: string;
   model: string;
+  /** null when the client sent no session id. */
+  sessionId: string | null;
+  /** null for the session's main agent. */
+  agentId: string | null;
   outcome: RecordOutcome;
   action: Action;
   httpStatus?: number;
@@ -408,6 +425,17 @@ export interface ModelUsage {
   costUsd: number;
 }
 
+export interface SessionUsage extends ModelUsage {
+  firstAt: string;
+  lastAt: string;
+  /** The same totals split by subagent id; `main` is the session's own agent. */
+  agents: Record<string, ModelUsage>;
+}
+
+/** Session key for requests that carried no session id. */
+export const NO_SESSION = 'unattributed';
+export const MAIN_AGENT = 'main';
+
 export interface FinOpsSnapshot {
   service: 'ctxra';
   version: string;
@@ -435,6 +463,8 @@ export interface FinOpsSnapshot {
     ratios: BudgetRatios;
   };
   byModel: Record<string, ModelUsage>;
+  /** Adds up to the overall totals. */
+  bySession: Record<string, SessionUsage>;
   pricing: { note: string; models: string[] };
 }
 
@@ -475,8 +505,15 @@ function fmtAmount(isUsd: boolean, value: number): string {
 const PREFIX_TTL_MS = 30 * 60_000;
 const MAX_SEEN_PREFIXES = 1000;
 
+function addUsage(usage: ModelUsage, record: UsageRecord): void {
+  usage.requests += 1;
+  usage.tokens += record.tokens;
+  usage.costUsd += record.costUsd;
+}
+
 interface LoopEntry {
   at: number;
+  caller: Caller;
   requestHash: string;
   stepHash: string | null;
 }
@@ -564,6 +601,8 @@ function parseUsageRecord(raw: unknown): UsageRecord | null {
     dayKey: typeof raw.dayKey === 'string' ? raw.dayKey : dayKeyOf(tsMs),
     monthKey: typeof raw.monthKey === 'string' ? raw.monthKey : monthKeyOf(tsMs),
     model: typeof raw.model === 'string' && raw.model !== '' ? raw.model : 'unknown',
+    sessionId: cleanId(raw.sessionId),
+    agentId: cleanId(raw.agentId),
     outcome,
     action,
     httpStatus: typeof raw.httpStatus === 'number' ? raw.httpStatus : undefined,
@@ -606,6 +645,7 @@ export class FinOpsEngine {
   private month: Bucket;
   private totals: Totals;
   private byModel: Record<string, ModelUsage>;
+  private bySession: Map<string, ModelUsage & { firstAt: string; lastAt: string; agents: Map<string, ModelUsage> }>;
   private loopWindow: LoopEntry[];
   private seenPrefixes: Map<string, number>;
 
@@ -625,6 +665,7 @@ export class FinOpsEngine {
     this.month = { key: monthKeyOf(nowTs), tokens: 0, costUsd: 0, requests: 0 };
     this.totals = emptyTotals();
     this.byModel = {};
+    this.bySession = new Map();
     this.loopWindow = [];
     this.seenPrefixes = new Map();
 
@@ -638,12 +679,12 @@ export class FinOpsEngine {
    * projects usage against the budget caps, and returns allow / warn / block
    * with human-readable reasons.
    */
-  preflight(body: unknown): PreflightResult {
+  preflight(body: unknown, caller: Caller = { sessionId: null, agentId: null }): PreflightResult {
     const now = this.clock();
     this.rollPeriods(now);
 
     const features = extractRequestFeatures(body, this.config);
-    const loop = this.checkLoop(features, now);
+    const loop = this.checkLoop(features, caller, now);
     const budget = this.evaluateBudget(now, {
       tokens: features.promptTokens,
       costUsd: features.estimatedInputCostUsd,
@@ -669,10 +710,10 @@ export class FinOpsEngine {
         ? 'warn'
         : 'allow';
 
-    return { action, reasons, features, loop, budget, now };
+    return { caller, action, reasons, features, loop, budget, now };
   }
 
-  private checkLoop(features: RequestFeatures, now: number): LoopCheck {
+  private checkLoop(features: RequestFeatures, caller: Caller, now: number): LoopCheck {
     const cfg: LoopGuardSettings = this.config.loopGuard;
     const base: LoopCheck = {
       action: 'allow',
@@ -692,13 +733,15 @@ export class FinOpsEngine {
     let requestMatches = 0;
     let stepMatches = 0;
     for (const entry of this.loopWindow) {
+      // Parallel sessions and subagents often start with the same request; only one agent repeating itself is a loop.
+      if (entry.caller.sessionId !== caller.sessionId || entry.caller.agentId !== caller.agentId) continue;
       if (entry.requestHash === features.requestHash) requestMatches += 1;
       if (features.stepHash !== null && entry.stepHash === features.stepHash) stepMatches += 1;
     }
     const requestRepeats = requestMatches + 1;
     const stepRepeats = features.stepHash === null ? 0 : Math.max(stepMatches + 1, features.stepRun);
 
-    this.loopWindow.push({ at: now, requestHash: features.requestHash, stepHash: features.stepHash });
+    this.loopWindow.push({ at: now, caller, requestHash: features.requestHash, stepHash: features.stepHash });
     if (this.loopWindow.length > cfg.windowSize) this.loopWindow = this.loopWindow.slice(-cfg.windowSize);
 
     let kind: 'request' | 'step' | null = null;
@@ -843,6 +886,8 @@ export class FinOpsEngine {
       dayKey: dayKeyOf(now),
       monthKey: monthKeyOf(now),
       model: features.model,
+      sessionId: decision.caller.sessionId,
+      agentId: decision.caller.agentId,
       outcome: options.outcome,
       action: decision.action,
       httpStatus: options.httpStatus,
@@ -923,10 +968,18 @@ export class FinOpsEngine {
     }
 
     const model = this.byModel[record.model] ?? { requests: 0, tokens: 0, costUsd: 0 };
-    model.requests += 1;
-    model.tokens += record.tokens;
-    model.costUsd += record.costUsd;
+    addUsage(model, record);
     this.byModel[record.model] = model;
+
+    const sessionKey = record.sessionId ?? NO_SESSION;
+    const session = this.bySession.get(sessionKey) ?? { requests: 0, tokens: 0, costUsd: 0, firstAt: record.ts, lastAt: record.ts, agents: new Map() };
+    this.bySession.set(sessionKey, session);
+    addUsage(session, record);
+    session.lastAt = record.ts;
+    const agentKey = record.agentId ?? MAIN_AGENT;
+    const agent = session.agents.get(agentKey) ?? { requests: 0, tokens: 0, costUsd: 0 };
+    session.agents.set(agentKey, agent);
+    addUsage(agent, record);
   }
 
   private appendLedger(record: UsageRecord): void {
@@ -996,6 +1049,12 @@ export class FinOpsEngine {
 
     const byModel: Record<string, ModelUsage> = {};
     for (const [model, usage] of Object.entries(this.byModel)) byModel[model] = { ...usage };
+    const bySession = Object.fromEntries(
+      Array.from(this.bySession, ([id, session]) => [
+        id,
+        { ...session, agents: Object.fromEntries(Array.from(session.agents, ([agent, usage]) => [agent, { ...usage }])) },
+      ]),
+    );
 
     return {
       service: 'ctxra',
@@ -1041,6 +1100,7 @@ export class FinOpsEngine {
         ratios: budget.ratios,
       },
       byModel,
+      bySession,
       pricing: { note: PRICING_NOTE, models: Object.keys(this.config.prices) },
     };
   }
