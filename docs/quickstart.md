@@ -136,6 +136,8 @@ ctxra handoff validate packet.json # exit 1 when invalid
 | `secretGuard.mode` | off | `warn` reports credentials found in requests; `block` also stops requests with a clearly recognizable key |
 | `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
 
+When your last 30 days were above the caps, `ctxra init`, `ctxra audit` and `ctxra connect claude` suggest higher ones: your busiest day and your 30-day total, plus 25%. Nothing changes until you run `ctxra audit --apply-caps`. It raises only the caps you were above, and never lowers one.
+
 Caps reset at local midnight and on the 1st of the month. If a cap is too tight during a long refactor, raise it in config rather than disabling the guard.
 
 ## Troubleshooting
@@ -143,7 +145,7 @@ Caps reset at local midnight and on the 1st of the month. If a cap is too tight 
 | Symptom | Cause / fix |
 | --- | --- |
 | `EADDRINUSE` | Another proxy is on the port: `--port 8788` or stop it |
-| Everything blocks right after `init` | Caps are low for your workload — check `ctxra metrics` and raise `dailyUsd`/`dailyTokens` |
+| Everything blocks right after `init` | Caps are low for your workload — run `ctxra audit --apply-caps`, or raise `dailyUsd`/`dailyTokens` yourself |
 | `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
 | `403 ctxra_secret_blocked` | You set `secretGuard.mode` to `block` and the conversation contains a key. `/rewind` to before it, or start a new session |
 | `403 ctxra_paused` | You turned on `idleGuard.pauseOnExpired` and the session's prompt cache has expired. Send again to continue |

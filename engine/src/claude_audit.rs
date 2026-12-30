@@ -130,6 +130,62 @@ pub struct LogAudit {
     pub days_over_cap: usize,
     /// Tokens as the caps count them: without cache reads.
     pub capped_tokens: u64,
+    pub peak_day_usd: f64,
+    pub peak_day_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caps {
+    pub daily_tokens: f64,
+    pub monthly_tokens: f64,
+    pub daily_usd: f64,
+    pub monthly_usd: f64,
+}
+
+impl Caps {
+    pub fn of(config: &CtxraConfig) -> Self {
+        let caps = &config.budgets;
+        Caps {
+            daily_tokens: caps.daily_tokens,
+            monthly_tokens: caps.monthly_tokens,
+            daily_usd: caps.daily_usd,
+            monthly_usd: caps.monthly_usd,
+        }
+    }
+
+    /// The caps under their names in the config file.
+    pub fn entries(&self) -> [(&'static str, f64); 4] {
+        [
+            ("dailyTokens", self.daily_tokens),
+            ("monthlyTokens", self.monthly_tokens),
+            ("dailyUsd", self.daily_usd),
+            ("monthlyUsd", self.monthly_usd),
+        ]
+    }
+}
+
+/// Usage plus 25%, rounded up to two or three digits: the busiest day then sits at the default
+/// warning line.
+fn with_room(used: f64) -> f64 {
+    let target = used * 1.25;
+    let mut step = 1.0;
+    while target / step >= 100.0 {
+        step *= 10.0;
+    }
+    (target / step).ceil() * step
+}
+
+/// Caps that would have let the last 30 days through, or `None` when the current ones do. Never
+/// lowers a cap.
+pub fn suggest_caps(caps: &Caps, logs: &LogAudit) -> Option<Caps> {
+    let fit = |cap: f64, used: f64| if used > cap { with_room(used) } else { cap };
+    let suggested = Caps {
+        daily_tokens: fit(caps.daily_tokens, logs.peak_day_tokens as f64),
+        monthly_tokens: fit(caps.monthly_tokens, logs.capped_tokens as f64),
+        daily_usd: fit(caps.daily_usd, logs.peak_day_usd),
+        monthly_usd: fit(caps.monthly_usd, logs.cost_usd),
+    };
+    (suggested != *caps).then_some(suggested)
 }
 
 /// The parts of a log row that are needed; message text is skipped while parsing.
@@ -273,6 +329,8 @@ pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> L
     }
     audit.sessions = sessions.len();
     audit.active_days = days.len();
+    audit.peak_day_usd = days.values().map(|day| day.0).fold(0.0, f64::max);
+    audit.peak_day_tokens = days.values().map(|day| day.1).max().unwrap_or(0);
     let caps = &config.budgets;
     let over = |day: &&(f64, u64)| day.0 > caps.daily_usd || day.1 as f64 > caps.daily_tokens;
     audit.days_over_cap = days.values().filter(over).count();
