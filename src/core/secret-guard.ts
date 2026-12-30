@@ -102,7 +102,7 @@ export const DEFAULT_PATTERNS: readonly SecretPattern[] = [
     id: 'env_assignment',
     label: '.env secret assignment',
     regex:
-      /(?<prefix>^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(?<secret>"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)/,
+      /(?<prefix>^[ \t]*(?:\d+[\t→])?[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(?<secret>"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)/m,
   },
 ];
 

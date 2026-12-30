@@ -114,7 +114,7 @@ const DEFAULT_PATTERN_SOURCES: [(&str, &str, &str); 11] = [
     (
         "env_assignment",
         ".env secret assignment",
-        r#"(?<prefix>^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(?<secret>"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)"#,
+        r#"(?m)(?<prefix>^[ \t]*(?:\d+[\t→])?[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*[ \t]*=[ \t]*)(?<secret>"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)"#,
     ),
 ];
 

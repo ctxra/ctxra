@@ -610,7 +610,7 @@ async function handleMetered(
 
     const isLoop = blockedBy.some((code) => code.startsWith('loop_'));
     if (paused) {
-      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff create). Asking this session to write the packet costs the same as continuing.`;
+      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff auto --session ${decision.caller.sessionId}). Asking this session to write the packet costs the same as continuing.`;
       sendJson(res, status, errorBody('ctxra_paused', message, { reasons: decision.reasons }), {
         ...actionHeadersOf(decision),
         'x-should-retry': 'false',

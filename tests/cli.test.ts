@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { runCli, type CliIO } from '../src/cli.js';
+import { findClaudeLog } from '../src/core/claude-log.js';
 
 interface Captured {
   code: number;
@@ -255,4 +256,87 @@ test('handoff: --data-dir and --config are honored', async () => {
   const listed = await cli(dir, 'handoff', 'list', '--data-dir', dataDir);
   assert.equal(listed.code, 0);
   assert.match(listed.out, /use a custom data dir/);
+});
+
+const SESSION_LOG = fs.readFileSync(new URL('../../tests/fixtures/claude-session.jsonl', import.meta.url), 'utf8');
+
+const userRow = (text: string): string => JSON.stringify({ type: 'user', cwd: '/work/shop', message: { role: 'user', content: text } });
+
+test('handoff auto: drafts a packet from a session log', async () => {
+  const dir = tempDir();
+  fs.writeFileSync(path.join(dir, 'log.jsonl'), SESSION_LOG);
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'log.jsonl', '--format', 'json');
+  assert.equal(created.code, 0, created.err);
+  const packet = JSON.parse(created.out) as Record<string, any>;
+  assert.equal(packet.goal, 'Refund endpoint');
+  assert.equal(packet.project, 'shop');
+  assert.deepEqual(packet.touchedFiles, [
+    { path: '/etc/shop.conf', change: 'edited once' },
+    { path: 'src/refund.ts', change: 'written, edited 2 times' },
+    { path: 'src/routes.ts', change: 'edited once' },
+  ]);
+  assert.deepEqual(packet.failedAttempts, [
+    { attempt: 'Bash: npm run e2e', error: 'Exit code 1 connection refused' },
+    { attempt: 'Edit: /work/shop/src/never.ts', error: 'String to replace not found in file.' },
+  ]);
+  assert.deepEqual(packet.nextSteps.map((next: { step: string }) => next.step), [
+    'Continue from the last request: 환불 한도를 10만원으로 넣어 줘',
+    'The last session stopped here, in its own words: 한도 검사를 넣었습니다. e2e는 아직 실패합니다.',
+    'Commands that worked last, latest first: `npm test`',
+    'Check `git status` first: files changed by shell commands are not listed here.',
+  ]);
+  assert.match(created.err, /drafted from log\.jsonl without calling a model/);
+  assert.match(created.err, /decisions are not in the log/);
+
+  const renamed = await cli(dir, 'handoff', 'auto', '--session', 'log.jsonl', '--goal', 'Ship refunds', '--format', 'json');
+  assert.equal(JSON.parse(renamed.out).goal, 'Ship refunds');
+});
+
+test('handoff auto: a long session fits the limit and a cut never exposes a secret', async () => {
+  const dir = tempDir();
+  // The 1,200-character cut lands inside the key.
+  const secret = `sk-ant-api03-${'A1b2C3d4'.repeat(8)}`;
+  fs.writeFileSync(path.join(dir, 'long.jsonl'), userRow(`${'x '.repeat(590)}${secret} ${'긴 요청 '.repeat(4000)}`));
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'long.jsonl', '--format', 'json');
+  assert.equal(created.code, 0, created.err);
+  assert.ok(JSON.parse(created.out).tokenBudget.remaining >= 0);
+  assert.doesNotMatch(created.out, /sk-ant-api03/);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, '.ctxra', 'handoffs.jsonl'), 'utf8'), /sk-ant-api03/);
+});
+
+test('handoff auto: masks .env lines quoted anywhere in the last request', async () => {
+  const dir = tempDir();
+  const lines = 'Use this file:\nPORT=1\nDB_PASSWORD=abc12345\n     3\tADMIN_TOKEN=zyx98765';
+  fs.writeFileSync(path.join(dir, 'env.jsonl'), userRow(lines));
+  const created = await cli(dir, 'handoff', 'auto', '--session', 'env.jsonl');
+  assert.equal(created.code, 0, created.err);
+  assert.match(created.err, /masked/);
+  assert.doesNotMatch(created.out, /abc12345|zyx98765/);
+  assert.match(created.out, /PORT=1/);
+});
+
+test('findClaudeLog: finds the newest log of a folder, or a session id in any project', () => {
+  const config = tempDir();
+  const project = path.join(config, 'projects', '-work-my-shop');
+  fs.mkdirSync(project, { recursive: true });
+  for (const [name, at] of [['new-1', 2000], ['old-1', 1000]] as const) {
+    fs.writeFileSync(path.join(project, `${name}.jsonl`), '');
+    fs.utimesSync(path.join(project, `${name}.jsonl`), at, at);
+  }
+  assert.equal(findClaudeLog('latest', config, '/work/my_shop'), path.join(project, 'new-1.jsonl'));
+  assert.equal(findClaudeLog('latest', config, '/work/other'), null);
+  assert.equal(findClaudeLog('old-1', config, '/work/other'), path.join(project, 'old-1.jsonl'));
+  assert.equal(findClaudeLog('../-work-my-shop/old-1', config, '/work/other'), null);
+});
+
+test('handoff auto: says so when there is nothing to draft from', async () => {
+  const dir = tempDir();
+  const missing = await cli(dir, 'handoff', 'auto', '--session', 'missing.jsonl');
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /No Claude Code session log for "missing\.jsonl"/);
+
+  fs.writeFileSync(path.join(dir, 'empty.jsonl'), '');
+  const empty = await cli(dir, 'handoff', 'auto', '--session', 'empty.jsonl');
+  assert.equal(empty.code, 1);
+  assert.match(empty.err, /no user request to hand off/);
 });

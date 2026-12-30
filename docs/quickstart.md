@@ -79,6 +79,15 @@ Ctxra metrics · live proxy http://127.0.0.1:8787
 
 ## 5. Hand off to the next agent
 
+From a Claude Code session, without calling a model:
+
+```bash
+cd <your project>
+ctxra handoff auto                 # the newest session of this folder, or --session <id>
+```
+
+It copies the last request, last reply, edited files, last commands and unresolved failures from the log on your computer. Add decisions yourself; the log does not mark them. Or write the packet from a file:
+
 ```bash
 cp ctxra/examples/handoff.json .   # from the clone, or write your own
 ctxra handoff create --file handoff.json

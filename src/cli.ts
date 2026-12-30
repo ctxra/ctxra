@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -22,6 +23,7 @@ import {
   type HandoffPacket,
 } from './core/handoff.js';
 import { HandoffStore } from './core/handoff-store.js';
+import { findClaudeLog, fitSessionDraft, readClaudeLog, type SessionDraft } from './core/claude-log.js';
 import { createSecretGuard, redactDeep } from './core/secret-guard.js';
 import { isRecord } from './core/tokens.js';
 import {
@@ -65,7 +67,7 @@ GLOBAL OPTIONS
 Run \`ctxra <command> --help\` for command-specific options.
 `;
 
-const HANDOFF_HELP = `Usage: ctxra handoff <create|show|list|validate> [options]
+const HANDOFF_HELP = `Usage: ctxra handoff <create|auto|show|list|validate> [options]
 
 Create a ~2,000-token handoff packet so the next agent (Claude Code → Cursor → Codex)
 starts with the goal, decisions, failed attempts, and next steps instead of re-reading
@@ -78,6 +80,10 @@ the whole session.
 
   ctxra handoff create --goal "Ship the proxy" [--from codex --to claude-code]
       Quick packet with only a goal.
+
+  ctxra handoff auto [--session latest]
+      Draft a packet from a Claude Code session log on this computer, without calling a model.
+      Takes latest (this folder), a session id from \`ctxra metrics\`, or a .jsonl file.
 
   ctxra handoff show [id] [--format md|json] [--out <file>]
       Print a saved packet (default: the latest).
@@ -417,7 +423,7 @@ export function formatMetricsReport(
       const state = s.expiresInMinutes > 0 ? `cache expires in ${s.expiresInMinutes} min` : 'cache expired';
       lines.push(`    ${s.sessionId.padEnd(36)} ${state} · continuing ${s.expiresInMinutes > 0 ? 'later ' : ''}costs about ${fmtUsd(s.extraUsd)} extra`);
     }
-    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff create');
+    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>');
   }
   lines.push('');
 
@@ -570,6 +576,8 @@ async function cmdHandoff(args: string[], io: CliIO): Promise<number> {
   switch (sub) {
     case 'create':
       return cmdHandoffCreate(rest, io);
+    case 'auto':
+      return cmdHandoffCreate(rest, io, true);
     case 'show':
       return cmdHandoffShow(rest, io);
     case 'list':
@@ -589,12 +597,20 @@ function openHandoffStore(io: CliIO, values: OptionValues): HandoffStore | null 
   return new HandoffStore(path.join(dataDir, 'handoffs.jsonl'));
 }
 
-async function cmdHandoffCreate(args: string[], io: CliIO): Promise<number> {
-  const usage = `Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
+/** `handoff create`, or `handoff auto` when the input is a session log. */
+async function cmdHandoffCreate(args: string[], io: CliIO, auto = false): Promise<number> {
+  const head = auto
+    ? `Usage: ctxra handoff auto [--session <id>] [options]
+
+Options:
+  --session <id>       Claude Code session log: latest (default), a session id, or a .jsonl file
+  --goal <text>        Replace the goal taken from the log`
+    : `Usage: ctxra handoff create (--file <handoff.json> | --goal <text>) [options]
 
 Options:
   --file <path>        JSON input (goal, touchedFiles, decisions, failedAttempts, nextSteps, ...)
-  --goal <text>        Quick goal without an input file
+  --goal <text>        Quick goal without an input file`;
+  const usage = `${head}
   --from <agent>       Sending agent (default: claude-code, or "from" in the input)
   --to <agent>         Receiving agent
   --project <name>     Project label
@@ -609,7 +625,7 @@ Options:
   const parsed = parseOptions(
     args,
     {
-      file: { type: 'string' },
+      [auto ? 'session' : 'file']: { type: 'string' },
       goal: { type: 'string' },
       from: { type: 'string' },
       to: { type: 'string' },
@@ -645,7 +661,8 @@ Options:
 
   const fileFlag = strOpt(parsed.values, 'file');
   const goalFlag = strOpt(parsed.values, 'goal');
-  if (fileFlag === undefined && goalFlag === undefined) {
+  const sessionFlag = auto ? (strOpt(parsed.values, 'session') ?? 'latest') : undefined;
+  if (fileFlag === undefined && goalFlag === undefined && sessionFlag === undefined) {
     io.stderr(`Provide --file <handoff.json> or --goal <text>.\n\n${usage}`);
     return 1;
   }
@@ -674,6 +691,28 @@ Options:
     inputRecord = parsedInput;
   }
 
+  let logPath: string | null = null;
+  if (sessionFlag !== undefined) {
+    const configDir = io.env.CLAUDE_CONFIG_DIR || path.join(io.env.HOME || os.homedir(), '.claude');
+    let draft: SessionDraft | null;
+    try {
+      logPath = findClaudeLog(sessionFlag, configDir, io.cwd);
+      if (logPath === null) {
+        io.stderr(`No Claude Code session log for "${sessionFlag}" (looked in ${configDir}).\n`);
+        return 1;
+      }
+      draft = readClaudeLog(fs.readFileSync(logPath, 'utf8'));
+    } catch (error) {
+      io.stderr(`Cannot read the session log: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 1;
+    }
+    if (draft === null) {
+      io.stderr(`${logPath} has no user request to hand off.\n`);
+      return 1;
+    }
+    inputRecord = { ...draft };
+  }
+
   if (goalFlag !== undefined) inputRecord.goal = goalFlag;
   const fromFlag = strOpt(parsed.values, 'from');
   if (fromFlag !== undefined) inputRecord.from = fromFlag;
@@ -699,6 +738,11 @@ Options:
       const ids = [...new Set(findings.map((finding) => finding.patternId))].join(', ');
       findingsSummary = `masked ${findings.length} potential secret${findings.length === 1 ? '' : 's'} (${ids})\n`;
     }
+  }
+
+  if (logPath !== null) {
+    const draft = inputRecord as unknown as SessionDraft & Pick<HandoffInput, 'from' | 'to' | 'tokenBudget'>;
+    inputRecord = { ...fitSessionDraft(draft, { from: draft.from, to: draft.to, tokenBudget: draft.tokenBudget }) };
   }
 
   let packet: HandoffPacket;
@@ -737,6 +781,10 @@ Options:
     return 1;
   }
 
+  if (logPath !== null) {
+    io.stderr(`drafted from ${displayPath(io.cwd, logPath)} without calling a model\n`);
+    io.stderr('note: decisions are not in the log; add them yourself before you paste the packet\n');
+  }
   if (findingsSummary !== '') io.stderr(findingsSummary);
   for (const warning of [...new Set(warnings)]) io.stderr(`warning: ${warning}\n`);
   io.stderr(`saved ${packet.id} · ${packet.tokenBudget.used}/${packet.tokenBudget.limit} tokens · ${displayPath(io.cwd, store.filePath)}\n`);
