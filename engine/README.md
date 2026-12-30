@@ -32,7 +32,7 @@ one codegen unit, symbol stripping, and `panic = "abort"`.
 ./target/release/ctxra proxy     # 127.0.0.1:8787
 
 # in another terminal
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+./target/release/ctxra connect claude     # undo: ctxra disconnect claude
 claude "refactor the parser"     # metered, guarded, and blocked at the caps
 
 ./target/release/ctxra metrics             # live proxy report, or the local ledger offline
@@ -51,6 +51,8 @@ claude "refactor the parser"     # metered, guarded, and blocked at the caps
 | --- | --- |
 | `init` | `--force`, `--config <path>` |
 | `audit` | `--json`, `--config <path>` |
+| `connect claude` | `--config <path>` |
+| `disconnect claude` | |
 | `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--quiet` |
 | `metrics` | `--url`, `--json`, `--prometheus`, `--timeout`, `--config`, `--data-dir` |
 | `handoff create` | `--file`, `--goal`, `--from`, `--to`, `--project`, `--limit`, `--format md\|json`, `--allow-over-budget`, `--no-redact`, `--data-dir`, `--config` |

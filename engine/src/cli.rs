@@ -4,6 +4,7 @@ use crate::claude_audit::{
     audit_claude_logs, claude_config_dir, detect_claude, BaseUrlState, ClaudeInstall, LogAudit,
     AUDIT_DAYS,
 };
+use crate::claude_connect::{connect_claude, disconnect_claude, local_proxy_url, Undo};
 use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
 use crate::config::SecretGuardMode;
 use crate::config::{
@@ -79,6 +80,7 @@ COMMANDS
   init       Create .ctxra/config.json with default budgets, loop guard, and pricing
   proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
   audit      Sum up what your Claude Code sessions cost in the last 30 days
+  connect    Send Claude Code through the proxy (disconnect undoes it)
   metrics    Show spend, prompt-cache rate, loop stats, and budget status
   handoff    Create and inspect ~2,000-token handoff packets between agents
 
@@ -260,6 +262,32 @@ struct AuditCmd {
     json: bool,
     #[arg(long)]
     config: Option<String>,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ctxra connect",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct ConnectCmd {
+    targets: Vec<String>,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ctxra disconnect",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct DisconnectCmd {
+    targets: Vec<String>,
     #[arg(short = 'h', long = "help")]
     help: bool,
 }
@@ -518,7 +546,8 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
             "  1. Start the proxy".to_string(),
             "       ctxra proxy".to_string(),
             "  2. Point your agents at it".to_string(),
-            "       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787".to_string(),
+            "       ctxra connect claude                              # Claude Code; undo with: ctxra disconnect claude".to_string(),
+            "       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787   # other Anthropic clients".to_string(),
             "       export OPENAI_BASE_URL=http://127.0.0.1:8787/v1   # with --upstream https://api.openai.com".to_string(),
             "  3. Watch spend, prompt-cache hit rate, and loop alerts".to_string(),
             "       ctxra metrics".to_string(),
@@ -541,7 +570,8 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
 /* -------------------------------------------------------------------------- */
 
 fn run_audit(config: &CtxraConfig, io: &CliIo) -> (ClaudeInstall, LogAudit) {
-    let proxy_url = format!("http://{}:{}", config.proxy.host, config.proxy.port);
+    let (host, port) = (&config.proxy.host, config.proxy.port);
+    let proxy_url = local_proxy_url(host, port).unwrap_or(format!("http://{host}:{port}"));
     (
         detect_claude(&io.env, &proxy_url),
         audit_claude_logs(config, &claude_config_dir(&io.env), (io.now)()),
@@ -585,7 +615,12 @@ fn format_audit(claude: &ClaudeInstall, logs: &LogAudit) -> String {
             "An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.".to_string(),
         ]);
     }
-    lines.extend(["", "Next: ctxra proxy", ""].map(String::from));
+    let next = if claude.found && claude.base_url == BaseUrlState::Default {
+        "Next: ctxra connect claude"
+    } else {
+        "Next: ctxra proxy"
+    };
+    lines.extend(["", next, ""].map(String::from));
     lines.join("\n")
 }
 
@@ -626,6 +661,163 @@ Options:
         "{}\n",
         serde_json::to_string_pretty(&report).unwrap_or_default()
     ));
+    0
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            connect / disconnect                            */
+/* -------------------------------------------------------------------------- */
+
+fn cap_warning(config: &CtxraConfig, logs: &LogAudit) -> Vec<String> {
+    let caps = &config.budgets;
+    let mut lines = Vec::new();
+    if logs.days_over_cap > 0 {
+        lines.push(format!(
+            "  You were above the daily cap ({} or {} tokens) on {} of {} days.",
+            fmt_usd(caps.daily_usd),
+            fmt_tokens(caps.daily_tokens),
+            logs.days_over_cap,
+            logs.active_days
+        ));
+    }
+    let tokens = logs.capped_tokens as f64;
+    if logs.cost_usd > caps.monthly_usd || tokens > caps.monthly_tokens {
+        lines.push(format!(
+            "  Your last {AUDIT_DAYS} days ({}, {} tokens) are above the monthly cap ({} or {} tokens).",
+            fmt_usd(logs.cost_usd),
+            fmt_tokens(tokens),
+            fmt_usd(caps.monthly_usd),
+            fmt_tokens(caps.monthly_tokens)
+        ));
+    }
+    if !lines.is_empty() {
+        lines.insert(
+            0,
+            "Warning: the proxy stops requests above a cap".to_string(),
+        );
+        lines.push(
+            "  Raise the caps under \"budgets\" in .ctxra/config.json if you do not want that."
+                .to_string(),
+        );
+        lines.push(String::new());
+    }
+    lines
+}
+
+const CONNECT_USAGE: &str = "Usage: ctxra connect claude [options]
+
+Adds the proxy address and one hook to the Claude Code user settings, after a backup. The hook stops a
+prompt with a message when the proxy is off; without it Claude Code would hang.
+Undo with: ctxra disconnect claude
+
+Options:
+  --config <path>     Config file with the proxy port (default .ctxra/config.json)
+  -h, --help          Show this help
+";
+
+fn cmd_connect(args: &[String], io: &CliIo) -> i32 {
+    let Some(cmd) = parse_cli::<ConnectCmd>(args, CONNECT_USAGE, io) else {
+        return 1;
+    };
+    if cmd.help {
+        io.out(CONNECT_USAGE);
+        return 0;
+    }
+    if cmd.targets != ["claude"] {
+        io.err(CONNECT_USAGE);
+        return 1;
+    }
+    let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
+        return 1;
+    };
+    let config = &loaded.config;
+    let Some(url) = local_proxy_url(&config.proxy.host, config.proxy.port) else {
+        io.err("Nothing was changed. proxy.host is not an address of this computer (127.0.0.1 or localhost).\n");
+        return 1;
+    };
+    let config_dir = claude_config_dir(&io.env);
+    let now = (io.now)();
+    let mut lines = cap_warning(config, &audit_claude_logs(config, &config_dir, now));
+    let connected = match connect_claude(&config_dir, &url, &io.env, now) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            io.err(&format!("Nothing was changed. {reason}\n"));
+            return 1;
+        }
+    };
+    if !connected.changed {
+        io.out(&format!(
+            "Claude Code is already connected to {url}. Nothing was changed.\n"
+        ));
+        return 0;
+    }
+    let backup = match &connected.backup {
+        Some(backup) => backup.display().to_string(),
+        None => "none, there was no settings file".to_string(),
+    };
+    lines.extend([
+        format!("Connected Claude Code to {url}"),
+        String::new(),
+        format!("Changed {}", connected.file.display()),
+        format!("  + env.ANTHROPIC_BASE_URL = {url}"),
+        "  + a UserPromptSubmit hook that stops with a message when the proxy is off".to_string(),
+        format!("Backup: {backup}"),
+        String::new(),
+        "Claude Code turns Remote Control off while it uses another address.".to_string(),
+        String::new(),
+        "Next: ctxra proxy (keep it running), then start a new Claude Code session".to_string(),
+        "Undo: ctxra disconnect claude".to_string(),
+        String::new(),
+    ]);
+    io.out(&lines.join("\n"));
+    0
+}
+
+const DISCONNECT_USAGE: &str = "Usage: ctxra disconnect claude
+
+Puts the Claude Code user settings back as they were before \"ctxra connect claude\". If you changed them
+since, only the proxy address and the hook are removed.
+
+Options:
+  -h, --help          Show this help
+";
+
+fn cmd_disconnect(args: &[String], io: &CliIo) -> i32 {
+    let Some(cmd) = parse_cli::<DisconnectCmd>(args, DISCONNECT_USAGE, io) else {
+        return 1;
+    };
+    if cmd.help {
+        io.out(DISCONNECT_USAGE);
+        return 0;
+    }
+    if cmd.targets != ["claude"] {
+        io.err(DISCONNECT_USAGE);
+        return 1;
+    }
+    let done = match disconnect_claude(&claude_config_dir(&io.env)) {
+        Ok(done) => done,
+        Err(reason) => {
+            io.err(&format!("Nothing was changed. {reason}\n"));
+            return 1;
+        }
+    };
+    let file = done.file.display();
+    io.out(&match done.result {
+        Undo::NotConnected => {
+            "Claude Code is not connected to Ctxra. Nothing was changed.\n".to_string()
+        }
+        Undo::Restored => format!("Disconnected. {file} is back to what it was.\n"),
+        Undo::Removed => format!("Disconnected. {file} changed after connecting, so only the proxy address and the hook were removed.\n"),
+    });
+    if let Some(backup) = done.backup {
+        io.out(&format!(
+            "The copy from before connecting is still there: {}\n",
+            backup.display()
+        ));
+    }
+    if done.result != Undo::NotConnected {
+        io.out("Restart open Claude Code sessions.\n");
+    }
     0
 }
 
@@ -1669,6 +1861,8 @@ pub async fn run_cli(argv: &[String], io: &CliIo) -> i32 {
         }
         Some("init") => cmd_init(&argv[1..], io),
         Some("audit") => cmd_audit(&argv[1..], io),
+        Some("connect") => cmd_connect(&argv[1..], io),
+        Some("disconnect") => cmd_disconnect(&argv[1..], io),
         Some("proxy") => cmd_proxy(&argv[1..], io).await,
         Some("metrics") => cmd_metrics(&argv[1..], io).await,
         Some("handoff") => cmd_handoff(&argv[1..], io).await,
@@ -2236,7 +2430,7 @@ Your last 30 days (3 session logs, read on this computer only)
   Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
 An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
 
-Next: ctxra proxy
+Next: ctxra connect claude
 "
         );
         for private in ["secret plan", "private", "\"s1\"", "work-a"] {
@@ -2260,6 +2454,9 @@ Next: ctxra proxy
             ("sessions", 3),
             ("responses", 6),
             ("idleRewrites", 3),
+            ("activeDays", 2),
+            ("daysOverCap", 0),
+            ("cappedTokens", 403_500),
         ] {
             assert_eq!(report[field], expected, "{field}");
         }
@@ -2298,5 +2495,183 @@ Next: ctxra proxy
             let report: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(report["claude"]["baseUrl"], expected, "{settings}");
         }
+    }
+
+    /// A home folder with these Claude Code settings; `None` for no settings file.
+    fn claude_home(settings: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = temp_dir("connect");
+        let file = dir.join(".claude/settings.json");
+        std::fs::create_dir(dir.join(".claude")).unwrap();
+        if let Some(text) = settings {
+            std::fs::write(&file, text).unwrap();
+        }
+        (dir, file)
+    }
+
+    fn file_count(settings_file: &Path) -> usize {
+        std::fs::read_dir(settings_file.parent().unwrap())
+            .unwrap()
+            .count()
+    }
+
+    fn read(file: &Path) -> String {
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_and_disconnect_bring_the_settings_back_byte_for_byte() {
+        let original = "{\n\t\"model\": \"opus\", \"env\": {},\n\t\"hooks\": {\"UserPromptSubmit\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"true\"}]}]}\n}";
+        let (dir, file) = claude_home(Some(original));
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions();
+        let (code, out, _) = cli(&dir, &["connect", "claude"]).await;
+        assert_eq!(code, 0);
+        assert!(out.contains("Undo: ctxra disconnect claude"), "{out}");
+        assert!(!out.contains("Warning"), "{out}");
+        let connected = read(&file);
+        let settings: Value = serde_json::from_str(&connected).unwrap();
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(
+            settings["env"],
+            json!({"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"})
+        );
+        let groups = settings["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(file_count(&file), 2); // the settings and one backup
+
+        let (_, out, _) = cli(&dir, &["connect", "claude"]).await;
+        assert!(out.contains("already connected"), "{out}");
+        assert_eq!((read(&file), file_count(&file)), (connected, 2));
+
+        let (_, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+        assert!(out.contains("is back to what it was"), "{out}");
+        assert_eq!((read(&file).as_str(), file_count(&file)), (original, 1));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions(), mode);
+        let (code, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+        assert!(code == 0 && out.contains("not connected to Ctxra"), "{out}");
+        assert_eq!(read(&file), original);
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_what_the_user_changed_after_connecting() {
+        let (dir, file) = claude_home(Some(r#"{"model": "opus"}"#));
+        cli(&dir, &["connect", "claude"]).await;
+        let mut settings: Value = serde_json::from_str(&read(&file)).unwrap();
+        settings["model"] = json!("sonnet");
+        settings["env"]["OTHER"] = json!("1");
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "command", "command": "mine"}));
+        std::fs::write(&file, settings.to_string()).unwrap();
+        let (_, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+        assert!(out.contains("changed after connecting") && out.contains("still there"));
+        let left: Value = serde_json::from_str(&read(&file)).unwrap();
+        assert_eq!(
+            left,
+            json!({
+                "model": "sonnet",
+                "env": {"OTHER": "1"},
+                "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "mine"}]}]}
+            })
+        );
+        assert_eq!(file_count(&file), 2);
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_a_settings_file_that_connect_made() {
+        let (dir, file) = claude_home(None);
+        let (_, out, _) = cli(&dir, &["connect", "claude"]).await;
+        assert!(out.contains("Backup: none"), "{out}");
+        assert_eq!(file_count(&file), 1);
+        cli(&dir, &["disconnect", "claude"]).await;
+        assert_eq!(file_count(&file), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_changes_nothing_when_that_would_not_be_safe() {
+        let gateway = [("ANTHROPIC_BASE_URL", "https://gateway.example")];
+        // The config file can come with a cloned project.
+        let host = [("CTXRA_HOST", "proxy.example")];
+        let cases: [(&str, &[(&str, &str)], &str); 8] = [
+            (
+                r#"{"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}}"#,
+                &[],
+                "already points to another address",
+            ),
+            ("{}", &gateway, "already points to another address"),
+            (
+                r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": 1}}"#,
+                &[],
+                "CLAUDE_CODE_USE_BEDROCK is set",
+            ),
+            (r#"{"disableAllHooks": true}"#, &[], "disableAllHooks"),
+            (r#"{"hooks": []}"#, &[], "unexpected structure"),
+            ("[]", &[], "unexpected structure"),
+            ("{ broken", &[], "not valid JSON"),
+            ("{}", &host, "not an address of this computer"),
+        ];
+        for (settings, env, reason) in cases {
+            let (dir, file) = claude_home(Some(settings));
+            let (code, _, err) = cli_with_env(&dir, env, &["connect", "claude"]).await;
+            assert_eq!(code, 1, "{settings}");
+            assert!(err.starts_with("Nothing was changed. "), "{err}");
+            assert!(err.contains(reason), "{err}");
+            assert_eq!((read(&file).as_str(), file_count(&file)), (settings, 1));
+        }
+        assert_eq!(cli(&temp_dir("connect-none"), &["connect"]).await.0, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_keeps_a_linked_settings_file_a_link() {
+        let (dir, file) = claude_home(None);
+        let real = dir.join("dotfiles.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        cli(&dir, &["connect", "claude"]).await;
+        assert!(read(&real).contains("ANTHROPIC_BASE_URL"));
+        cli(&dir, &["disconnect", "claude"]).await;
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert_eq!(read(&real), "{}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_hook_stops_the_prompt_while_the_proxy_is_off() {
+        let (dir, file) = claude_home(Some("{}"));
+        cli_with_env(&dir, &[("CTXRA_PORT", "9")], &["connect", "claude"]).await;
+        let settings: Value = serde_json::from_str(&read(&file)).unwrap();
+        let hook = &settings["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+        let output = std::process::Command::new("sh")
+            .args(["-c", hook["command"].as_str().unwrap()])
+            .output()
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["decision"], "block");
+        let reason = answer["reason"].as_str().unwrap();
+        assert!(reason.contains("ctxra proxy. ") && reason.contains("ctxra disconnect claude"));
+    }
+
+    #[tokio::test]
+    async fn connect_warns_first_when_the_last_30_days_were_above_the_caps() {
+        let (dir, _) = claude_home(None);
+        let logs = dir.join(".claude/projects/-work-a");
+        std::fs::create_dir_all(&logs).unwrap();
+        for name in ["s1.jsonl", "s2.jsonl"] {
+            let from = Path::new(CLAUDE_HOME).join("projects/-work-a").join(name);
+            std::fs::write(logs.join(name), std::fs::read(from).unwrap()).unwrap();
+        }
+        let env = [("CTXRA_DAILY_USD", "0.0001"), ("CTXRA_MONTHLY_USD", "1")];
+        let (_, out, _) = cli_with_env(&dir, &env, &["connect", "claude"]).await;
+        assert!(
+            out.starts_with(
+                "Warning: the proxy stops requests above a cap\n  You were above the daily cap ("
+            ),
+            "{out}"
+        );
+        assert!(out.contains("above the monthly cap ($1.00 or "), "{out}");
     }
 }

@@ -46,7 +46,8 @@ macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the 
 ```bash
 ctxra init                                            # caps and prices, and what your last 30 days cost
 ctxra proxy &                                         # listens on 127.0.0.1:8787
-ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude       # work as usual, then: ctxra metrics
+ctxra connect claude                                  # once; undo with: ctxra disconnect claude
+claude                                                # work as usual, then: ctxra metrics
 ```
 
 - **No cloud, no account, no telemetry.** Everything is a local file, and the proxy never stores prompts. A handoff packet does hold text you hand over, with secrets masked, in `.ctxra/handoffs.jsonl`.
@@ -195,6 +196,7 @@ A fixed schema instead of a wall of chat history:
 
 ```
 ctxra init                                   create .ctxra/config.json and sum up your last 30 days
+ctxra connect claude                         send Claude Code through the proxy; undo: ctxra disconnect claude
 ctxra audit [--json]                         what your Claude Code sessions cost in the last 30 days
 ctxra proxy [--port 8787] [--upstream URL]   run the metering proxy
 ctxra metrics [--json|--prometheus]          live proxy metrics, or the local ledger

@@ -3,7 +3,7 @@
 
 use crate::config::{resolve_price, CtxraConfig};
 use crate::finops::{compute_cost_usd_for, normalize_usage, NormalizedUsage};
-use crate::util::parse_iso_ms;
+use crate::util::{day_key_of, parse_iso_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -125,6 +125,11 @@ pub struct LogAudit {
     pub idle_rewrites: usize,
     /// What those rewrites cost more than reading the context from a live cache.
     pub idle_extra_usd: f64,
+    pub active_days: usize,
+    /// Days whose usage was above a daily cap in the config.
+    pub days_over_cap: usize,
+    /// Tokens as the caps count them: without cache reads.
+    pub capped_tokens: u64,
 }
 
 /// The parts of a log row that are needed; message text is skipped while parsing.
@@ -250,18 +255,27 @@ pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> L
     };
     let recent = |response: &Logged| (since..=now).contains(&response.at);
     let mut sessions: HashSet<&str> = HashSet::new();
+    let mut days: HashMap<String, (f64, u64)> = HashMap::new(); // USD and tokens
     let (mut read, mut prompt) = (0, 0);
     for response in responses.iter().filter(|r| recent(r)) {
         sessions.insert(&response.session);
         audit.responses += 1;
-        audit.cost_usd += compute_cost_usd_for(
-            &resolve_price(config, &response.model).price,
-            &response.usage,
-        );
-        read += response.usage.cache_read_tokens;
-        prompt += prompt_of(&response.usage);
+        let u = &response.usage;
+        let usd = compute_cost_usd_for(&resolve_price(config, &response.model).price, u);
+        let tokens = u.input_tokens + u.cache_creation_tokens + u.output_tokens;
+        audit.cost_usd += usd;
+        audit.capped_tokens += tokens;
+        let day = days.entry(day_key_of(response.at)).or_default();
+        day.0 += usd;
+        day.1 += tokens;
+        read += u.cache_read_tokens;
+        prompt += prompt_of(u);
     }
     audit.sessions = sessions.len();
+    audit.active_days = days.len();
+    let caps = &config.budgets;
+    let over = |day: &&(f64, u64)| day.0 > caps.daily_usd || day.1 as f64 > caps.daily_tokens;
+    audit.days_over_cap = days.values().filter(over).count();
     audit.cache_hit_ratio = read as f64 / prompt.max(1) as f64;
 
     for timeline in &timelines {

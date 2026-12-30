@@ -24,6 +24,7 @@ import {
 } from './core/handoff.js';
 import { HandoffStore } from './core/handoff-store.js';
 import { findClaudeLog, fitSessionDraft, readClaudeLog, type SessionDraft } from './core/claude-log.js';
+import { ConnectError, connectClaude, disconnectClaude, localProxyUrl } from './core/claude-connect.js';
 import { AUDIT_DAYS, auditClaudeLogs, claudeConfigDir, detectClaude, type ClaudeInstall, type LogAudit } from './core/claude-audit.js';
 import { createSecretGuard, redactDeep } from './core/secret-guard.js';
 import { isRecord } from './core/tokens.js';
@@ -59,6 +60,7 @@ COMMANDS
   init       Create .ctxra/config.json with default budgets, loop guard, and pricing
   proxy      Start the local FinOps reverse proxy (default 127.0.0.1:8787)
   audit      Sum up what your Claude Code sessions cost in the last 30 days
+  connect    Send Claude Code through the proxy (disconnect undoes it)
   metrics    Show spend, prompt-cache rate, loop stats, and budget status
   handoff    Create and inspect ~2,000-token handoff packets between agents
 
@@ -216,7 +218,8 @@ async function cmdInit(args: string[], io: CliIO): Promise<number> {
       '  1. Start the proxy',
       '       ctxra proxy',
       '  2. Point your agents at it',
-      '       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787',
+      '       ctxra connect claude                              # Claude Code; undo with: ctxra disconnect claude',
+      '       export ANTHROPIC_BASE_URL=http://127.0.0.1:8787   # other Anthropic clients',
       '       export OPENAI_BASE_URL=http://127.0.0.1:8787/v1   # with --upstream https://api.openai.com',
       '  3. Watch spend, prompt-cache hit rate, and loop alerts',
       '       ctxra metrics',
@@ -237,7 +240,7 @@ async function cmdInit(args: string[], io: CliIO): Promise<number> {
 
 function runAudit(config: CtxraConfig, io: CliIO): [ClaudeInstall, LogAudit] {
   const { host, port } = config.proxy;
-  return [detectClaude(io.env, `http://${host}:${port}`), auditClaudeLogs(config, claudeConfigDir(io.env), io.now())];
+  return [detectClaude(io.env, localProxyUrl(host, port) ?? `http://${host}:${port}`), auditClaudeLogs(config, claudeConfigDir(io.env), io.now())];
 }
 
 const BASE_URL_TEXT: Record<ClaudeInstall['baseUrl'], string> = {
@@ -264,7 +267,7 @@ function formatAudit(claude: ClaudeInstall, logs: LogAudit): string {
       'An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.',
     );
   }
-  lines.push('', 'Next: ctxra proxy', '');
+  lines.push('', `Next: ctxra ${claude.found && claude.baseUrl === 'default' ? 'connect claude' : 'proxy'}`, '');
   return lines.join('\n');
 }
 
@@ -295,6 +298,105 @@ Options:
   const [claude, logs] = runAudit(loaded.config, io);
   io.stdout(parsed.values.json === true ? `${JSON.stringify({ claude, days: AUDIT_DAYS, ...logs }, null, 2)}\n` : formatAudit(claude, logs));
   return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            connect / disconnect                            */
+/* -------------------------------------------------------------------------- */
+
+function capWarning(config: CtxraConfig, logs: LogAudit): string[] {
+  const { dailyUsd, dailyTokens, monthlyUsd, monthlyTokens } = config.budgets;
+  const lines: string[] = [];
+  if (logs.daysOverCap > 0) {
+    lines.push(`  You were above the daily cap (${fmtUsd(dailyUsd)} or ${fmtTokens(dailyTokens)} tokens) on ${logs.daysOverCap} of ${logs.activeDays} days.`);
+  }
+  if (logs.costUsd > monthlyUsd || logs.cappedTokens > monthlyTokens) {
+    lines.push(`  Your last ${AUDIT_DAYS} days (${fmtUsd(logs.costUsd)}, ${fmtTokens(logs.cappedTokens)} tokens) are above the monthly cap (${fmtUsd(monthlyUsd)} or ${fmtTokens(monthlyTokens)} tokens).`);
+  }
+  if (lines.length === 0) return [];
+  return ['Warning: the proxy stops requests above a cap', ...lines, '  Raise the caps under "budgets" in .ctxra/config.json if you do not want that.', ''];
+}
+
+function cmdConnect(command: 'connect' | 'disconnect', args: string[], io: CliIO): number {
+  const connect = command === 'connect';
+  const usage = connect
+    ? `Usage: ctxra connect claude [options]
+
+Adds the proxy address and one hook to the Claude Code user settings, after a backup. The hook stops a
+prompt with a message when the proxy is off; without it Claude Code would hang.
+Undo with: ctxra disconnect claude
+
+Options:
+  --config <path>     Config file with the proxy port (default .ctxra/config.json)
+  -h, --help          Show this help
+`
+    : `Usage: ctxra disconnect claude
+
+Puts the Claude Code user settings back as they were before "ctxra connect claude". If you changed them
+since, only the proxy address and the hook are removed.
+
+Options:
+  -h, --help          Show this help
+`;
+  const help = { help: { type: 'boolean', short: 'h' } } as const;
+  const parsed = parseOptions(args, connect ? { config: { type: 'string' }, ...help } : help, usage, io);
+  if (!parsed) return 1;
+  if (parsed.values.help === true) {
+    io.stdout(usage);
+    return 0;
+  }
+  if (parsed.positionals.length !== 1 || parsed.positionals[0] !== 'claude') {
+    io.stderr(usage);
+    return 1;
+  }
+  const configDir = claudeConfigDir(io.env);
+  try {
+    if (!connect) {
+      const { file, result, backup } = disconnectClaude(configDir);
+      const text = {
+        'not-connected': `Claude Code is not connected to Ctxra. Nothing was changed.`,
+        restored: `Disconnected. ${file} is back to what it was.`,
+        removed: `Disconnected. ${file} changed after connecting, so only the proxy address and the hook were removed.`,
+      }[result];
+      io.stdout(`${text}\n`);
+      if (backup !== null) io.stdout(`The copy from before connecting is still there: ${backup}\n`);
+      if (result !== 'not-connected') io.stdout('Restart open Claude Code sessions.\n');
+      return 0;
+    }
+    const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'));
+    if (!loaded) return 1;
+    const { config } = loaded;
+    const url = localProxyUrl(config.proxy.host, config.proxy.port);
+    if (url === null) throw new ConnectError('proxy.host is not an address of this computer (127.0.0.1 or localhost).');
+    const warning = capWarning(config, auditClaudeLogs(config, configDir, io.now()));
+    const { file, changed, backup } = connectClaude(configDir, url, io.env, io.now());
+    if (!changed) {
+      io.stdout(`Claude Code is already connected to ${url}. Nothing was changed.\n`);
+      return 0;
+    }
+    io.stdout(
+      [
+        ...warning,
+        `Connected Claude Code to ${url}`,
+        '',
+        `Changed ${file}`,
+        `  + env.ANTHROPIC_BASE_URL = ${url}`,
+        '  + a UserPromptSubmit hook that stops with a message when the proxy is off',
+        `Backup: ${backup ?? 'none, there was no settings file'}`,
+        '',
+        'Claude Code turns Remote Control off while it uses another address.',
+        '',
+        'Next: ctxra proxy (keep it running), then start a new Claude Code session',
+        'Undo: ctxra disconnect claude',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    io.stderr(`Nothing was changed. ${reason}\n`);
+    return 1;
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1052,6 +1154,9 @@ export async function runCli(argv: string[], io: Partial<CliIO> = {}): Promise<n
       return cmdInit(rest, full);
     case 'audit':
       return cmdAudit(rest, full);
+    case 'connect':
+    case 'disconnect':
+      return cmdConnect(command, rest, full);
     case 'proxy':
       return cmdProxy(rest, full);
     case 'metrics':

@@ -39,7 +39,10 @@ ctxra proxy v0.1.0
 ## 3. Point an agent at it
 
 ```bash
-# Claude Code / Anthropic SDK
+# Claude Code: once, then start a new session
+ctxra connect claude
+
+# Other Anthropic SDK clients
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 
 # OpenAI / Codex CLI / OpenAI SDK
@@ -48,6 +51,21 @@ export OPENAI_BASE_URL=http://127.0.0.1:8788/v1
 ```
 
 Auth headers pass through untouched — Ctxra never stores your key.
+
+`ctxra connect claude` changes one file, the Claude Code user settings (`~/.claude/settings.json`, or the one in `CLAUDE_CONFIG_DIR`):
+
+- It copies the file to `settings.json.ctxra-backup-<time>` first.
+- It adds `env.ANTHROPIC_BASE_URL` and one `UserPromptSubmit` hook. When the proxy is off, the hook stops your prompt and tells you what to do. Without it Claude Code would hang.
+- It changes nothing when the file is not valid JSON, when another address or provider is set, or when hooks are turned off.
+- It warns you when your last 30 days were above the caps, because the proxy stops requests above a cap.
+
+`ctxra disconnect claude` puts the original file back byte for byte. If you changed the settings in the meantime, it removes only the address and the hook.
+
+Good to know:
+
+- Claude Code turns Remote Control off while it uses another address.
+- If the proxy stops in the middle of an answer, that answer hangs; the next prompt shows the message.
+- `ANTHROPIC_BASE_URL` in a project's own `.claude/settings.json` wins over the user settings.
 
 ## 4. Read the numbers
 
