@@ -15,11 +15,23 @@
 | What | Result |
 | --- | --- |
 | Cost math against Claude Code's own numbers | 0.000% largest difference over 175 session totals |
-| Largest avoidable cost found in 175 real sessions | 11.8% of $1,249 went to rewriting the prompt cache after 60+ idle minutes |
 | Delay added per request (820 real requests replayed) | 2.10 ms p50, 5.79 ms p99 |
 | Tokens saved on those replayed sessions | None. Ctxra does not shrink requests yet; it meters, caps and stops loops |
 
+Where the money went in the same 175 sessions ($1,249 at API list prices):
+
+| Avoidable cost | Measured |
+| --- | --- |
+| Prompt cache written again after 60+ idle minutes | 59 times, $146.99, **11.8%** of the cost |
+| Identical tool results sent again in a session | **0.05%** of tool-result text |
+
 One developer's sessions on one computer, 2026-12-30, costs at API list prices. Conditions, limits and commands to repeat it: [`BENCHMARKS.md`](BENCHMARKS.md).
+
+Measure your own sessions, from a clone. It calls no API and prints totals only:
+
+```bash
+npm install && npm run build && node benchmarks/claude-code-logs.mjs ~/.claude/projects
+```
 
 ## Install
 
