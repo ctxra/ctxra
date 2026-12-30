@@ -116,6 +116,20 @@ pub struct LoopGuardSettings {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IdleGuardSettings {
+    pub enabled: bool,
+    /// `ctxra metrics` lists a session as about to expire once it has been idle this long.
+    #[serde(serialize_with = "ser_js_f64")]
+    pub warn_after_minutes: f64,
+    /// Only speak up when writing the context to the cache again costs at least this much more than reading it.
+    #[serde(serialize_with = "ser_js_f64")]
+    pub min_extra_usd: f64,
+    /// Stop the first request after the cache expired once, so the user can hand off instead. Sending again continues.
+    pub pause_on_expired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CtxraConfig {
     pub version: u32,
     /// Directory (relative to the working dir, or absolute) holding usage.jsonl and handoffs.jsonl.
@@ -123,6 +137,7 @@ pub struct CtxraConfig {
     pub proxy: ProxySettings,
     pub budgets: BudgetCaps,
     pub loop_guard: LoopGuardSettings,
+    pub idle_guard: IdleGuardSettings,
     /// Model price table keyed by model id or longest-prefix key; `default` is the fallback.
     pub prices: BTreeMap<String, ModelPrice>,
 }
@@ -258,6 +273,12 @@ pub fn default_config() -> CtxraConfig {
             repeat_threshold: 3,
             block_threshold: 5,
             min_step_chars: 24,
+        },
+        idle_guard: IdleGuardSettings {
+            enabled: true,
+            warn_after_minutes: 50.0,
+            min_extra_usd: 1.0,
+            pause_on_expired: false,
         },
         prices,
     }
@@ -497,6 +518,36 @@ pub fn merge_config(
                     ..Default::default()
                 },
             )? as u64;
+        }
+    }
+
+    if let Some(v) = obj.get("idleGuard") {
+        let g = as_object(v, "idleGuard", source)?;
+        let guard = &mut out.idle_guard;
+        for (field, target) in [
+            ("enabled", &mut guard.enabled),
+            ("pauseOnExpired", &mut guard.pause_on_expired),
+        ] {
+            match g.get(field) {
+                None => {}
+                Some(Value::Bool(b)) => *target = *b,
+                Some(_) => return Err(format!("{source}: idleGuard.{field} must be a boolean")),
+            }
+        }
+        for (field, target) in [
+            ("warnAfterMinutes", &mut guard.warn_after_minutes),
+            ("minExtraUsd", &mut guard.min_extra_usd),
+        ] {
+            if let Some(v) = g.get(field) {
+                *target = number_field(
+                    v,
+                    &format!("{source}: idleGuard.{field}"),
+                    NumberOpts {
+                        min: Some(0.0),
+                        ..Default::default()
+                    },
+                )?;
+            }
         }
     }
 
@@ -917,6 +968,27 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("Invalid JSON"), "{err}");
+    }
+
+    #[test]
+    fn idle_guard_fields_are_merged_and_checked() {
+        let merge = |guard: Value| {
+            merge_config(
+                &default_config(),
+                &serde_json::json!({"idleGuard": guard}),
+                "test",
+            )
+        };
+        let guard = merge(serde_json::json!({"pauseOnExpired": true, "minExtraUsd": 2}))
+            .unwrap()
+            .idle_guard;
+        assert!(guard.enabled && guard.pause_on_expired);
+        assert_eq!((guard.warn_after_minutes, guard.min_extra_usd), (50.0, 2.0));
+        assert_eq!(
+            merge(serde_json::json!({"pauseOnExpired": "yes"})).unwrap_err(),
+            "test: idleGuard.pauseOnExpired must be a boolean"
+        );
+        assert!(merge(serde_json::json!({"minExtraUsd": -1})).is_err());
     }
 
     #[test]

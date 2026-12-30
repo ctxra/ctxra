@@ -611,6 +611,20 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
     } else {
         "  loop guard  disabled".to_string()
     };
+    let idle_guard = &config.idle_guard;
+    let idle_line = if idle_guard.enabled {
+        format!(
+            "  idle guard  prompt cache expired and {}+ extra → {}",
+            fmt_usd(idle_guard.min_extra_usd),
+            if idle_guard.pause_on_expired {
+                "pause once"
+            } else {
+                "warn"
+            }
+        )
+    } else {
+        "  idle guard  disabled".to_string()
+    };
     io.out(
         &[
             format!("ctxra proxy v{CTXRA_VERSION}"),
@@ -626,6 +640,7 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
                 (budgets.warn_ratio * 100.0).round() as i64
             ),
             loop_line,
+            idle_line,
             String::new(),
             "Point your agent at the proxy:".to_string(),
             format!("  export ANTHROPIC_BASE_URL={}", running.url),
@@ -745,6 +760,35 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
         "  Loop guard    {} detected · {} warned · {} blocked",
         snap.loops.detected, snap.loops.warned, snap.loops.blocked
     ));
+    if let Some(idle) = &snap.idle {
+        lines.push(format!(
+            "  Idle cache    {} continued after expiry (about {} extra) · {} paused",
+            idle.warned,
+            fmt_usd(idle.extra_usd),
+            idle.paused
+        ));
+        for s in idle.sessions.iter().take(MAX_SESSIONS_SHOWN) {
+            let (state, later) = if s.expires_in_minutes > 0 {
+                let state = format!("cache expires in {} min", s.expires_in_minutes);
+                (state, "later ")
+            } else {
+                ("cache expired".to_string(), "")
+            };
+            lines.push(format!(
+                "    {} {} · continuing {}costs about {} extra",
+                pad_end(&s.session_id, 36),
+                state,
+                later,
+                fmt_usd(s.extra_usd)
+            ));
+        }
+        if !idle.sessions.is_empty() {
+            lines.push(
+                "    → start a new session from a handoff packet instead: ctxra handoff create"
+                    .to_string(),
+            );
+        }
+    }
     lines.push(String::new());
 
     let mut models: Vec<(&String, &crate::finops::ModelUsage)> = snap.by_model.iter().collect();

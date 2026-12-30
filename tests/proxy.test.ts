@@ -373,6 +373,70 @@ test('loop guard: the same request blocks at the cap without hitting upstream', 
   assert.equal(upstream.hits.length, 2);
 });
 
+/* -------------------------------- idle guard ------------------------------ */
+
+/** A proxy that starts with a ledger whose session last wrote 200,000 tokens to the 1-hour cache two hours ago. */
+async function startWithExpiredSession(idleGuard: Record<string, unknown>) {
+  const upstream = await fakeUpstream();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-proxy-idle-'));
+  fs.mkdirSync(path.join(dataDir, '.ctxra'));
+  const record = {
+    ts: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+    model: 'claude-opus-5-5',
+    sessionId: 's1',
+    outcome: 'completed',
+    cacheCreationTokens: 200_000,
+    cacheCreation1hTokens: 200_000,
+  };
+  fs.writeFileSync(path.join(dataDir, '.ctxra', 'usage.jsonl'), `${JSON.stringify(record)}\n`);
+  const proxy = await startProxyServer({
+    config: mergeConfig(defaultConfig(), {
+      proxy: { host: '127.0.0.1', port: 0, upstreamUrl: upstream.url, timeoutMs: 5000 },
+      budgets: { dailyTokens: 1e9, monthlyTokens: 1e9 },
+      idleGuard,
+    }),
+    cwd: dataDir,
+  });
+  servers.push(() => proxy.close());
+  const send = (text: string): Promise<Response> =>
+    fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 's1' },
+      body: JSON.stringify({ ...messageBody(text + 'word'.repeat(210_000)), model: 'claude-opus-5-5' }),
+    });
+  return { proxy, upstream, send };
+}
+
+test('idle guard: warns in a header and forwards the request unchanged by default', async () => {
+  const { upstream, send } = await startWithExpiredSession({});
+  const response = await send('hello again ');
+  assert.equal(response.status, 200);
+  assert.equal(
+    response.headers.get('x-ctxra-cache-ttl-warn'),
+    'expired; idle-minutes=120; ttl-minutes=60; tokens=200000; extra-usd=1.56',
+  );
+  assert.equal(JSON.parse(upstream.hits[0]!.body).messages[0].content, `hello again ${'word'.repeat(210_000)}`);
+  assert.equal((await send('next ')).headers.get('x-ctxra-cache-ttl-warn'), null);
+});
+
+test('idle guard: pauses once with a status agents do not retry, then lets the next request through', async () => {
+  const { proxy, upstream, send } = await startWithExpiredSession({ pauseOnExpired: true });
+  const paused = await send('hello again ');
+  assert.equal(paused.status, 403);
+  assert.equal(paused.headers.get('x-should-retry'), 'false');
+  assert.equal(paused.headers.get('x-ctxra-reasons'), 'cache_expired');
+  const { error } = (await paused.json()) as { error: { type: string; message: string } };
+  assert.equal(error.type, 'ctxra_paused');
+  assert.match(error.message, /about \$1\.56 extra\. Send it again to continue/);
+  assert.equal(upstream.hits.length, 0);
+
+  assert.equal((await send('yes, continue ')).status, 200);
+  assert.equal(upstream.hits.length, 1);
+  const text = await (await fetch(`${proxy.url}/metrics?format=prometheus`)).text();
+  assert.match(text, /ctxra_cache_expired_paused_total 1/);
+  assert.match(text, /ctxra_cache_expired_warned_total 1/);
+});
+
 /* -------------------------------- passthrough ----------------------------- */
 
 test('GET passthrough: non-metered paths are forwarded transparently', async () => {

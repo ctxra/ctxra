@@ -332,6 +332,9 @@ Options:
       loop.enabled
         ? `  loop guard  ${loop.repeatThreshold} repeats → warn · ${loop.blockThreshold} → block (window ${Math.round(loop.ttlMs / 60_000)}m)`
         : '  loop guard  disabled',
+      config.idleGuard.enabled
+        ? `  idle guard  prompt cache expired and ${fmtUsd(config.idleGuard.minExtraUsd)}+ extra → ${config.idleGuard.pauseOnExpired ? 'pause once' : 'warn'}`
+        : '  idle guard  disabled',
       '',
       'Point your agent at the proxy:',
       `  export ANTHROPIC_BASE_URL=${running.url}`,
@@ -407,6 +410,15 @@ export function formatMetricsReport(
     `  Duplication   ${fmtTokens(snap.duplicateContext.duplicateTokens)} prefix tokens resent in ${snap.duplicateContext.repeatedRequests} request(s) (${fmtPct(snap.duplicateContext.duplicateRatio)} of ${fmtTokens(snap.duplicateContext.prefixTokens)} prefix tokens)`,
   );
   lines.push(`  Loop guard    ${snap.loops.detected} detected · ${snap.loops.warned} warned · ${snap.loops.blocked} blocked`);
+  // An older proxy does not report expired caches.
+  if (snap.idle) {
+    lines.push(`  Idle cache    ${snap.idle.warned} continued after expiry (about ${fmtUsd(snap.idle.extraUsd)} extra) · ${snap.idle.paused} paused`);
+    for (const s of snap.idle.sessions.slice(0, MAX_SESSIONS_SHOWN)) {
+      const state = s.expiresInMinutes > 0 ? `cache expires in ${s.expiresInMinutes} min` : 'cache expired';
+      lines.push(`    ${s.sessionId.padEnd(36)} ${state} · continuing ${s.expiresInMinutes > 0 ? 'later ' : ''}costs about ${fmtUsd(s.extraUsd)} extra`);
+    }
+    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff create');
+  }
   lines.push('');
 
   const models = Object.entries(snap.byModel).sort((a, b) => b[1].costUsd - a[1].costUsd);
