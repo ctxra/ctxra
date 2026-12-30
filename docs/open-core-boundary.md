@@ -52,4 +52,4 @@ Because both are plain data in, plain data out, an open-source user can write th
 - We will not make the open core artificially worse to sell the cloud tier.
 - We will not gate the ledger, a cap reset, or a security fix behind a plan.
 
-Questions about the boundary belong in [GitHub Discussions](https://github.com/RosieOh/ctxra/discussions), not in a sales call.
+Questions about the boundary belong in [GitHub Discussions](https://github.com/ctxra/ctxra/discussions), not in a sales call.

@@ -35,7 +35,7 @@ npx ctxra init
 npx ctxra proxy
 
 # from source today
-git clone https://github.com/RosieOh/ctxra
+git clone https://github.com/ctxra/ctxra
 cd ctxra && npm install && npm run build
 node dist/cli.js init
 node dist/cli.js proxy

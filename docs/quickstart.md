@@ -9,7 +9,7 @@ Five minutes from zero to a metered, budget-capped agent session.
 npx ctxra init
 
 # from source
-git clone https://github.com/RosieOh/ctxra
+git clone https://github.com/ctxra/ctxra
 cd ctxra && npm install && npm run build
 node dist/cli.js init
 ```

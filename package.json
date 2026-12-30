@@ -38,11 +38,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/RosieOh/ctxra.git"
+    "url": "https://github.com/ctxra/ctxra.git"
   },
-  "homepage": "https://github.com/RosieOh/ctxra#readme",
+  "homepage": "https://github.com/ctxra/ctxra#readme",
   "bugs": {
-    "url": "https://github.com/RosieOh/ctxra/issues"
+    "url": "https://github.com/ctxra/ctxra/issues"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"try{require('node:fs').chmodSync('dist/cli.js',0o755)}catch{}\"",
