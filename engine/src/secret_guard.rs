@@ -7,7 +7,7 @@
 //! scoring, org-specific policies, and a managed vault so raw secrets never
 //! live in process memory.
 
-use fancy_regex::Regex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -53,12 +53,12 @@ const PLACEHOLDER_PREFIX: &str = "[CTXRA_SECRET_";
 const PLACEHOLDER_PATTERN: &str = r"\[CTXRA_SECRET_\d+\]";
 
 fn placeholder_re() -> &'static regex::Regex {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(PLACEHOLDER_PATTERN).expect("valid placeholder regex"))
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(PLACEHOLDER_PATTERN).expect("valid placeholder regex"))
 }
 
 /// The eleven default credential families. Written with the JavaScript regex
-/// semantics of the TypeScript v0.1 guard (the URL rule consumes the trailing
+/// semantics of the TypeScript v0.1 guard (`\b` is ASCII-only; the URL rule consumes the trailing
 /// `@` instead of using a lookahead, which keeps the same matches).
 const DEFAULT_PATTERN_SOURCES: [(&str, &str, &str); 11] = [
     (
@@ -69,47 +69,47 @@ const DEFAULT_PATTERN_SOURCES: [(&str, &str, &str); 11] = [
     (
         "anthropic_key",
         "Anthropic API key",
-        r"\bsk-ant-[A-Za-z0-9_-]{20,}",
+        r"(?-u:\b)sk-ant-[A-Za-z0-9_-]{20,}",
     ),
     (
         "openai_key",
         "OpenAI API key",
-        r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}",
+        r"(?-u:\b)sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}",
     ),
     (
         "github_token",
         "GitHub token",
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+        r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
     ),
     (
         "aws_access_key",
         "AWS access key ID",
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)",
     ),
     (
         "google_api_key",
         "Google API key",
-        r"\bAIza[0-9A-Za-z_-]{35}\b",
+        r"(?-u:\b)AIza[0-9A-Za-z_-]{35}(?-u:\b)",
     ),
     (
         "slack_token",
         "Slack token",
-        r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+        r"(?-u:\b)xox[abprs]-[A-Za-z0-9-]{10,}(?-u:\b)",
     ),
     (
         "jwt",
         "JWT",
-        r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?-u:\b)",
     ),
     (
         "bearer_token",
         "Bearer token",
-        r"\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*",
+        r"(?-u:\b)Bearer\s+[A-Za-z0-9._~+/-]{16,}=*",
     ),
     (
         "url_credentials",
         "URL with embedded password",
-        r"(?<prefix>\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)(?<secret>[^/\s@]+)@",
+        r"(?<prefix>(?-u:\b)[a-z][a-z0-9+.-]*://[^/\s:@]+:)(?<secret>[^/\s@]+)@",
     ),
     (
         "env_assignment",
@@ -129,6 +129,14 @@ pub fn default_patterns() -> Vec<SecretPattern> {
                 .collect()
         })
         .clone()
+}
+
+/// A value that was already masked, for example in a pasted handoff packet.
+pub(crate) fn is_placeholder(value: &str) -> bool {
+    value
+        .strip_prefix(['"', '\''])
+        .unwrap_or(value)
+        .starts_with(PLACEHOLDER_PREFIX)
 }
 
 fn mask_preview(value: &str) -> String {
@@ -198,47 +206,40 @@ impl RegexSecretGuard {
     }
 
     /// Report matches without modifying the text or the vault.
-    pub fn scan(&self, text: &str) -> Vec<SecretFinding> {
-        let mut findings: Vec<SecretFinding> = Vec::new();
-        if text.is_empty() {
-            return findings;
-        }
-        for pattern in &self.patterns {
-            for item in pattern.regex.captures_iter(text) {
-                let caps = match item {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
-                let m = match caps.get(0) {
-                    Some(m) => m,
-                    None => continue,
-                };
-                match caps.name("secret").filter(|s| !s.as_str().is_empty()) {
-                    Some(secret) => {
-                        findings.push(SecretFinding {
-                            pattern_id: pattern.id.clone(),
-                            label: pattern.label.clone(),
-                            index: text[..secret.start()].encode_utf16().count(),
-                            length: secret.as_str().encode_utf16().count(),
-                            preview: mask_preview(secret.as_str()),
-                            placeholder: None,
-                        });
-                    }
-                    None => {
-                        findings.push(SecretFinding {
-                            pattern_id: pattern.id.clone(),
-                            label: pattern.label.clone(),
-                            index: text[..m.start()].encode_utf16().count(),
-                            length: m.as_str().encode_utf16().count(),
-                            preview: mask_preview(m.as_str()),
-                            placeholder: None,
-                        });
-                    }
+    pub fn patterns(&self) -> &[SecretPattern] {
+        &self.patterns
+    }
+
+    /// Where each rule matches, as (rule number, byte range of the secret), in text order.
+    pub(crate) fn matches(&self, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+        let mut found = Vec::new();
+        for (rule, pattern) in self.patterns.iter().enumerate() {
+            for caps in pattern.regex.captures_iter(text) {
+                let secret = caps.name("secret").filter(|s| !s.as_str().is_empty());
+                if let Some(hit) = secret.or_else(|| caps.get(0)) {
+                    found.push((rule, hit.range()));
                 }
             }
         }
-        findings.sort_by_key(|f| f.index);
-        findings
+        found.sort_by_key(|(_, range)| range.start);
+        found
+    }
+
+    pub fn scan(&self, text: &str) -> Vec<SecretFinding> {
+        self.matches(text)
+            .into_iter()
+            .map(|(rule, range)| {
+                let secret = &text[range.clone()];
+                SecretFinding {
+                    pattern_id: self.patterns[rule].id.clone(),
+                    label: self.patterns[rule].label.clone(),
+                    index: text[..range.start].encode_utf16().count(),
+                    length: secret.encode_utf16().count(),
+                    preview: mask_preview(secret),
+                    placeholder: None,
+                }
+            })
+            .collect()
     }
 
     /// Replace matches with placeholders and keep the originals in memory.
@@ -259,11 +260,7 @@ impl RegexSecretGuard {
             let mut matched_spans: Vec<(usize, usize)> = Vec::new();
             let mut batch: Vec<SecretFinding> = Vec::new();
 
-            for item in pattern.regex.captures_iter(&current) {
-                let caps = match item {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
+            for caps in pattern.regex.captures_iter(&current) {
                 let m = match caps.get(0) {
                     Some(m) => m,
                     None => continue,
@@ -498,6 +495,15 @@ mod tests {
     }
 
     #[test]
+    fn scan_stays_fast_on_a_long_conversation() {
+        let text = "const total = rows.map((row) => row.cost); // sum of all rows\n".repeat(32_000);
+        let started = std::time::Instant::now();
+        assert!(create_secret_guard().scan(&text).is_empty());
+        // About 2 MB. The backtracking engine used before needed minutes.
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
     fn redact_env_assignments_keep_the_key_name() {
         let mut g = create_secret_guard();
         let original = format!(
@@ -632,7 +638,7 @@ mod tests {
         }
         assert_eq!(patterns.len(), 11);
         for pattern in &patterns {
-            assert!(!pattern.regex.is_match("").unwrap());
+            assert!(!pattern.regex.is_match(""));
         }
     }
 }

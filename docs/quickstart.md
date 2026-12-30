@@ -113,6 +113,7 @@ ctxra handoff validate packet.json # exit 1 when invalid
 | `idleGuard.minExtraUsd` | 1 | Say something only when continuing after the prompt cache expired costs at least this much extra |
 | `idleGuard.pauseOnExpired` | false | Stop that first late request once, with the cost in the message; sending again continues |
 | `idleGuard.warnAfterMinutes` | 50 | When `ctxra metrics` starts listing an idle session with a 1-hour cache |
+| `secretGuard.mode` | off | `warn` reports credentials found in requests; `block` also stops requests with a clearly recognizable key |
 | `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
 
 Caps reset at local midnight and on the 1st of the month. If a cap is too tight during a long refactor, raise it in config rather than disabling the guard.
@@ -124,6 +125,7 @@ Caps reset at local midnight and on the 1st of the month. If a cap is too tight 
 | `EADDRINUSE` | Another proxy is on the port: `--port 8788` or stop it |
 | Everything blocks right after `init` | Caps are low for your workload — check `ctxra metrics` and raise `dailyUsd`/`dailyTokens` |
 | `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
+| `403 ctxra_secret_blocked` | You set `secretGuard.mode` to `block` and the conversation contains a key. `/rewind` to before it, or start a new session |
 | `403 ctxra_paused` | You turned on `idleGuard.pauseOnExpired` and the session's prompt cache has expired. Send again to continue |
 | Costs look off | Prices are estimates by default; set your real rates under `prices`. Ledger rows with `usageEstimated: true` had no usage from the provider |
 | `502 ctxra_upstream_error` | Upstream unreachable/timeout — check `--upstream` and `proxy.timeoutMs` |

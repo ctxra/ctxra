@@ -1,11 +1,13 @@
 //! `axum` reverse proxy: metered/guarded model API endpoints, health and
 //! metrics endpoints, and transparent passthrough for everything else.
 
+use crate::config::SecretGuardMode;
 use crate::config::{CtxraConfig, CTXRA_VERSION};
 use crate::finops::{
     clean_id, normalize_usage, Action, Caller, DecisionReason, FinOpsEngine, FinOpsEngineOptions,
     FinOpsSnapshot, NormalizedUsage, PreflightResult, RecordOptions, RecordOutcome,
 };
+use crate::request_guard::RequestSecretGuard;
 use crate::tokens::{canonical_json, estimate_tokens, js_f64_string, short_hash, TokenCounter};
 use crate::util::{iso_string, now_ms};
 use axum::body::{to_bytes, Body};
@@ -69,10 +71,19 @@ pub struct ProxyErrorLog {
     pub message: String,
 }
 
+/// Credentials found in a request, reported once per session.
+#[derive(Clone, Debug)]
+pub struct ProxySecretLog {
+    pub path: String,
+    pub action: &'static str,
+    pub rules: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ProxyLogEvent {
     Request(ProxyRequestLog),
     Error(ProxyErrorLog),
+    Secret(ProxySecretLog),
 }
 
 pub type ProxyLogger = Arc<dyn Fn(ProxyLogEvent) + Send + Sync>;
@@ -84,6 +95,13 @@ fn round_ms(value: f64) -> String {
 pub fn format_log_event(event: &ProxyLogEvent) -> String {
     let ts = iso_string(now_ms());
     match event {
+        ProxyLogEvent::Secret(e) => format!(
+            "[{}] secret guard {} ({}): {}",
+            ts,
+            e.path,
+            e.action,
+            e.rules.join(",")
+        ),
         ProxyLogEvent::Error(e) => format!("[{}] upstream error {}: {}", ts, e.path, e.message),
         ProxyLogEvent::Request(r) => {
             let mut parts: Vec<String> = vec![format!(
@@ -162,6 +180,7 @@ impl ProxyOptions {
 struct ProxyState {
     config: CtxraConfig,
     engine: Arc<FinOpsEngine>,
+    secrets: Arc<RequestSecretGuard>,
     logger: ProxyLogger,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     started_at: i64,
@@ -725,10 +744,83 @@ async fn dispatch(State(state): State<ProxyState>, req: Request<Body>) -> Respon
     if method == Method::GET && path == "/" {
         return handle_root();
     }
-    if method == Method::POST && METERED_PATHS.contains(&path.as_str()) {
+    if state.secrets.mode == SecretGuardMode::Off {
+        return forward(state, req, path, query).await;
+    }
+
+    let (parts, body) = req.into_parts();
+    let Ok(raw) = to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
+        return body_too_large();
+    };
+    let body = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+    let session_id = caller_of(&parts.headers).session_id;
+    let secrets = state
+        .secrets
+        .check(&body, session_id.as_deref(), (state.now)());
+    let req = Request::from_parts(parts, Body::from(raw));
+    let Some(secrets) = secrets else {
+        return forward(state, req, path, query).await;
+    };
+    if secrets.is_new {
+        (state.logger)(ProxyLogEvent::Secret(ProxySecretLog {
+            path: path.clone(),
+            action: secrets.action(),
+            rules: secrets.rules.clone(),
+        }));
+    }
+    let mut response = if secrets.block {
+        let message = state.secrets.block_message(&secrets.rules);
+        // Agents do not retry a 403 with this header, so the message reaches the user at once.
+        json_response(
+            StatusCode::FORBIDDEN,
+            &error_body("ctxra_secret_blocked", &message, None),
+            &[
+                ("x-ctxra-action", "block".to_string()),
+                ("x-ctxra-reasons", "secret_detected".to_string()),
+                ("x-should-retry", "false".to_string()),
+            ],
+            false,
+        )
+    } else {
+        forward(state, req, path, query).await
+    };
+    response.headers_mut().insert(
+        "x-ctxra-secret-guard",
+        header_value(&format!(
+            "{}; count={}; rules={}",
+            secrets.action(),
+            secrets.count,
+            secrets.rules.join(",")
+        )),
+    );
+    response
+}
+
+async fn forward(state: ProxyState, req: Request<Body>, path: String, query: String) -> Response {
+    if req.method() == Method::POST && METERED_PATHS.contains(&path.as_str()) {
         return handle_metered(state, req, path, query).await;
     }
     handle_passthrough(state, req, path, query).await
+}
+
+fn body_too_large() -> Response {
+    json_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &error_body(
+            "ctxra_bad_request",
+            &format!("request body exceeds {} bytes", MAX_REQUEST_BODY_BYTES),
+            None,
+        ),
+        &[],
+        false,
+    )
+}
+
+fn render_secret_counts(secrets: &RequestSecretGuard) -> String {
+    let name = "ctxra_secret_requests_total";
+    let (warned, blocked) = secrets.counts();
+    format!("# HELP {name} Requests in which a credential was found.\n# TYPE {name} counter\n{name}{{action=\"warn\"}} {warned}\n{name}{{action=\"block\"}} {blocked}\n")
 }
 
 fn handle_health(state: &ProxyState) -> Response {
@@ -776,7 +868,7 @@ fn handle_metrics(state: &ProxyState, query: &str) -> Response {
     let format = query_param(query, "format").unwrap_or_else(|| "json".to_string());
     let snap = state.engine.snapshot();
     if format == "prometheus" || format == "prom" {
-        let text = render_prometheus(&snap);
+        let text = render_prometheus(&snap) + &render_secret_counts(&state.secrets);
         return text_response(
             StatusCode::OK,
             "text/plain; version=0.0.4; charset=utf-8",
@@ -785,6 +877,11 @@ fn handle_metrics(state: &ProxyState, query: &str) -> Response {
     }
     let mut value = serde_json::to_value(&snap).unwrap_or_else(|_| Value::Object(Map::new()));
     if let Some(obj) = value.as_object_mut() {
+        let (warned, blocked) = state.secrets.counts();
+        obj.insert(
+            "secretGuard".to_string(),
+            json!({ "mode": state.secrets.mode, "warned": warned, "blocked": blocked }),
+        );
         obj.insert(
             "proxy".to_string(),
             json!({
@@ -870,18 +967,7 @@ async fn handle_metered(
 
     let raw = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &error_body(
-                    "ctxra_bad_request",
-                    &format!("request body exceeds {} bytes", MAX_REQUEST_BODY_BYTES),
-                    None,
-                ),
-                &[],
-                false,
-            )
-        }
+        Err(_) => return body_too_large(),
     };
 
     let parsed: Value = match serde_json::from_slice(&raw) {
@@ -1354,18 +1440,7 @@ async fn handle_passthrough(
     let (parts, body) = req.into_parts();
     let raw = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &error_body(
-                    "ctxra_bad_request",
-                    &format!("request body exceeds {} bytes", MAX_REQUEST_BODY_BYTES),
-                    None,
-                ),
-                &[],
-                false,
-            )
-        }
+        Err(_) => return body_too_large(),
     };
 
     let target = format!(
@@ -1470,9 +1545,22 @@ pub fn build_proxy_handler(options: ProxyOptions) -> Result<(Router, Arc<FinOpsE
         .build()
         .map_err(|e| format!("could not build HTTP client: {}", e))?;
 
+    let error_logger = logger.clone();
+    let secrets = Arc::new(RequestSecretGuard::new(
+        config.secret_guard.mode,
+        &engine.data_dir,
+        Box::new(move |context, message| {
+            error_logger(ProxyLogEvent::Error(ProxyErrorLog {
+                path: context.to_string(),
+                message: message.to_string(),
+            }))
+        }),
+    ));
+
     let state = ProxyState {
         config,
         engine: engine.clone(),
+        secrets,
         logger,
         now,
         started_at,

@@ -154,3 +154,9 @@ test('resolvePrice: exact, longest-prefix, and default fallback', () => {
   assert.equal(unknown.estimated, true);
   assert.ok(unknown.price.inputPerMTok > 0);
 });
+
+test('secretGuard.mode is off by default and only takes known modes', () => {
+  assert.equal(defaultConfig().secretGuard.mode, 'off');
+  assert.equal(mergeConfig(defaultConfig(), { secretGuard: { mode: 'warn' } }).secretGuard.mode, 'warn');
+  assert.throws(() => mergeConfig(defaultConfig(), { secretGuard: { mode: 'on' as never } }), /secretGuard\.mode must be/);
+});

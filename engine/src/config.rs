@@ -128,6 +128,33 @@ pub struct IdleGuardSettings {
     pub pause_on_expired: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretGuardMode {
+    #[default]
+    Off,
+    /// Report credentials found in requests.
+    Warn,
+    /// Also stop requests with a clearly recognizable key.
+    Block,
+}
+
+impl SecretGuardMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecretGuardMode::Off => "off",
+            SecretGuardMode::Warn => "warn",
+            SecretGuardMode::Block => "block",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretGuardSettings {
+    pub mode: SecretGuardMode,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CtxraConfig {
@@ -138,6 +165,7 @@ pub struct CtxraConfig {
     pub budgets: BudgetCaps,
     pub loop_guard: LoopGuardSettings,
     pub idle_guard: IdleGuardSettings,
+    pub secret_guard: SecretGuardSettings,
     /// Model price table keyed by model id or longest-prefix key; `default` is the fallback.
     pub prices: BTreeMap<String, ModelPrice>,
 }
@@ -280,6 +308,7 @@ pub fn default_config() -> CtxraConfig {
             min_extra_usd: 1.0,
             pause_on_expired: false,
         },
+        secret_guard: SecretGuardSettings::default(),
         prices,
     }
 }
@@ -518,6 +547,14 @@ pub fn merge_config(
                     ..Default::default()
                 },
             )? as u64;
+        }
+    }
+
+    if let Some(v) = obj.get("secretGuard") {
+        if let Some(mode) = as_object(v, "secretGuard", source)?.get("mode") {
+            out.secret_guard.mode = serde_json::from_value(mode.clone()).map_err(|_| {
+                format!("{source}: secretGuard.mode must be \"off\", \"warn\" or \"block\"")
+            })?;
         }
     }
 
@@ -968,6 +1005,23 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("Invalid JSON"), "{err}");
+    }
+
+    #[test]
+    fn secret_guard_mode_is_off_by_default_and_only_takes_known_modes() {
+        let merge = |mode: &str| {
+            let patch = serde_json::json!({"secretGuard": {"mode": mode}});
+            merge_config(&default_config(), &patch, "test")
+        };
+        assert_eq!(default_config().secret_guard.mode, SecretGuardMode::Off);
+        assert_eq!(
+            merge("warn").unwrap().secret_guard.mode,
+            SecretGuardMode::Warn
+        );
+        assert_eq!(
+            merge("on").unwrap_err(),
+            "test: secretGuard.mode must be \"off\", \"warn\" or \"block\""
+        );
     }
 
     #[test]
