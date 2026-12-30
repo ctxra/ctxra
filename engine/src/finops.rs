@@ -1,0 +1,2213 @@
+//! Layer A — token FinOps engine.
+//!
+//! Stateful but dependency-free: a rolling loop window in memory, a prefix map
+//! for duplicate-context / cache estimates, and an append-only JSONL ledger
+//! (no prompts, no responses — only hashes, token counts, and costs).
+
+use crate::config::{
+    resolve_price, BudgetCaps, CtxraConfig, ModelPrice, CTXRA_VERSION, PRICING_NOTE,
+};
+use crate::tokens::{canonical_json, estimate_tokens, js_string, sha256_hex};
+use crate::util::{
+    day_key_of, fmt_amount, iso_string, month_key_of, now_ms, parse_iso_ms, ser_js_f64,
+    ser_js_opt_f64,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write as IoWrite;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Warn,
+    Block,
+}
+
+impl Action {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::Warn => "warn",
+            Action::Block => "block",
+        }
+    }
+}
+
+impl std::fmt::Display for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordOutcome {
+    #[default]
+    Completed,
+    Blocked,
+    Error,
+}
+
+impl RecordOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RecordOutcome::Completed => "completed",
+            RecordOutcome::Blocked => "blocked",
+            RecordOutcome::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionReason {
+    pub code: String,
+    pub action: Action,
+    pub message: String,
+}
+
+/* -------------------------------------------------------------------------- */
+/*                              usage normalization                           */
+/* -------------------------------------------------------------------------- */
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedUsage {
+    /// Non-cached prompt tokens (Anthropic `input_tokens`, OpenAI prompt minus cached).
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// true when the provider reported explicit prompt-cache fields.
+    pub cache_reported: bool,
+}
+
+impl NormalizedUsage {
+    pub fn zero() -> Self {
+        NormalizedUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_reported: false,
+        }
+    }
+}
+
+fn count_of(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f.is_finite() && f > 0.0 => f.floor() as u64,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn non_null(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|v| !v.is_null())
+}
+
+/// Normalize provider usage payloads into one shape.
+/// Understands Anthropic Messages (`input_tokens` / `output_tokens` /
+/// `cache_read_input_tokens` / `cache_creation_input_tokens`) and OpenAI
+/// (`prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens`,
+/// plus the Responses API `input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens`).
+pub fn normalize_usage(raw: Option<&Value>) -> NormalizedUsage {
+    let obj = match raw.and_then(|v| v.as_object()) {
+        Some(o) => o,
+        None => return NormalizedUsage::zero(),
+    };
+    let details = obj
+        .get("prompt_tokens_details")
+        .filter(|v| v.is_object())
+        .or_else(|| obj.get("input_tokens_details").filter(|v| v.is_object()));
+
+    let raw_input = if obj.contains_key("input_tokens") {
+        count_of(obj.get("input_tokens"))
+    } else {
+        count_of(obj.get("prompt_tokens"))
+    };
+    let output = if obj.contains_key("output_tokens") {
+        count_of(obj.get("output_tokens"))
+    } else {
+        count_of(obj.get("completion_tokens"))
+    };
+    let cache_read = count_of(
+        non_null(obj.get("cache_read_input_tokens"))
+            .or_else(|| non_null(details.and_then(|d| d.get("cached_tokens"))))
+            .or_else(|| non_null(obj.get("cache_read_tokens"))),
+    );
+    let cache_creation = count_of(
+        non_null(obj.get("cache_creation_input_tokens"))
+            .or_else(|| non_null(obj.get("cache_write_tokens"))),
+    );
+    let cache_reported = obj.contains_key("cache_read_input_tokens")
+        || obj.contains_key("cache_creation_input_tokens")
+        || details.map_or(false, |d| {
+            d.as_object()
+                .map_or(false, |o| o.contains_key("cached_tokens"))
+        });
+    // OpenAI prompt tokens include cached tokens; Anthropic input_tokens exclude them.
+    let includes_cached = obj.contains_key("prompt_tokens") || details.is_some();
+    let input_tokens = if includes_cached {
+        raw_input.saturating_sub(cache_read)
+    } else {
+        raw_input
+    };
+
+    NormalizedUsage {
+        input_tokens,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
+        cache_reported,
+    }
+}
+
+pub fn compute_cost_usd(
+    price: &ModelPrice,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+) -> f64 {
+    (input_tokens as f64 * price.input_per_m_tok
+        + output_tokens as f64 * price.output_per_m_tok
+        + cache_read_tokens as f64 * price.cache_read_per_m_tok
+        + cache_creation_tokens as f64 * price.cache_write_per_m_tok)
+        / 1_000_000.0
+}
+
+pub fn compute_cost_usd_for(price: &ModelPrice, usage: &NormalizedUsage) -> f64 {
+    compute_cost_usd(
+        price,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_creation_tokens,
+    )
+}
+
+/* -------------------------------------------------------------------------- */
+/*                             request feature extraction                      */
+/* -------------------------------------------------------------------------- */
+
+const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
+
+fn extract_content_text(content: Option<&Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => {
+            let parts: Vec<String> = blocks
+                .iter()
+                .map(block_to_text)
+                .filter(|t| !t.is_empty())
+                .collect();
+            parts.join("\n")
+        }
+        Some(v @ Value::Object(_)) => block_to_text(v),
+        Some(other) => js_string(other),
+    }
+}
+
+fn block_to_text(block: &Value) -> String {
+    if let Value::String(s) = block {
+        return s.clone();
+    }
+    let obj = match block.as_object() {
+        Some(o) => o,
+        None => {
+            if block.is_null() {
+                return String::new();
+            }
+            return js_string(block);
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(Value::String(s)) = obj.get("text") {
+        parts.push(s.clone());
+    }
+    if let Some(Value::String(s)) = obj.get("thinking") {
+        parts.push(s.clone());
+    }
+    if let Some(Value::String(s)) = obj.get("name") {
+        parts.push(s.clone());
+    }
+    if let Some(Value::String(s)) = obj.get("arguments") {
+        parts.push(s.clone());
+    }
+    if let Some(v) = obj.get("output") {
+        parts.push(match v {
+            Value::String(s) => s.clone(),
+            other => canonical_json(other),
+        });
+    }
+    if let Some(v) = obj.get("input") {
+        parts.push(canonical_json(v));
+    }
+    if let Some(v) = obj.get("content") {
+        parts.push(extract_content_text(Some(v)));
+    }
+    if parts.is_empty() {
+        return canonical_json(block);
+    }
+    parts.join(" ")
+}
+
+struct NormalizedMessage {
+    role: String,
+    text: String,
+}
+
+fn extract_messages(body: &serde_json::Map<String, Value>) -> Vec<NormalizedMessage> {
+    if let Some(Value::Array(raw_messages)) = body.get("messages") {
+        return raw_messages
+            .iter()
+            .map(|message| match message.as_object() {
+                None => NormalizedMessage {
+                    role: "user".to_string(),
+                    text: match message {
+                        Value::String(s) => s.clone(),
+                        other => canonical_json(other),
+                    },
+                },
+                Some(msg) => {
+                    let role = msg
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let mut parts: Vec<String> = Vec::new();
+                    let text = extract_content_text(msg.get("content"));
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                    if let Some(Value::String(name)) = msg.get("name") {
+                        parts.push(name.clone());
+                    }
+                    if let Some(tc) = msg.get("tool_calls") {
+                        parts.push(canonical_json(tc));
+                    }
+                    if let Some(fc) = msg.get("function_call") {
+                        parts.push(canonical_json(fc));
+                    }
+                    NormalizedMessage {
+                        role,
+                        text: parts.join("\n"),
+                    }
+                }
+            })
+            .collect();
+    }
+
+    // OpenAI Responses API shape: `input` is a string or an array of items.
+    match body.get("input") {
+        Some(Value::String(input)) => vec![NormalizedMessage {
+            role: "user".to_string(),
+            text: input.clone(),
+        }],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item.as_object() {
+                None => NormalizedMessage {
+                    role: "user".to_string(),
+                    text: match item {
+                        Value::String(s) => s.clone(),
+                        other => canonical_json(other),
+                    },
+                },
+                Some(obj) => {
+                    let role = obj
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| obj.get("type").and_then(|v| v.as_str()))
+                        .unwrap_or("user")
+                        .to_string();
+                    let text = match obj.get("content") {
+                        Some(v) => extract_content_text(Some(v)),
+                        None => block_to_text(item),
+                    };
+                    NormalizedMessage { role, text }
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestFeatures {
+    pub model: String,
+    pub stream: bool,
+    /// sha256 of the canonical request body — identical requests share this hash.
+    pub request_hash: String,
+    /// sha256 of the last message (the tool call / step being repeated), or null for tiny messages.
+    pub step_hash: Option<String>,
+    /// sha256 of the reusable prefix: model + system + tools + every message except the last one.
+    pub prefix_hash: String,
+    /// Estimated tokens of the system prompt plus tool schemas.
+    pub system_tokens: u64,
+    /// Estimated tokens of all messages.
+    pub message_tokens: u64,
+    /// Estimated tokens that are identical across consecutive turns (system + tools + prior messages).
+    pub prefix_tokens: u64,
+    /// Estimated total prompt tokens (system + tools + messages).
+    pub prompt_tokens: u64,
+    pub max_output_tokens: Option<u64>,
+    /// Prompt-only preflight cost estimate (what the projected budget check uses).
+    #[serde(serialize_with = "ser_js_f64")]
+    pub estimated_input_cost_usd: f64,
+    /// Prompt + max_tokens ceiling, when the request declares max_tokens.
+    #[serde(serialize_with = "ser_js_opt_f64")]
+    pub estimated_max_cost_usd: Option<f64>,
+}
+
+fn normalize_step_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn extract_request_features(body: &Value, config: &CtxraConfig) -> RequestFeatures {
+    let empty = serde_json::Map::new();
+    let record = body.as_object().unwrap_or(&empty);
+
+    let model = record
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let system_raw = record.get("system").cloned().unwrap_or(Value::Null);
+    let tools_raw = record.get("tools").cloned().unwrap_or(Value::Null);
+    let messages_raw = non_null(record.get("messages"))
+        .or_else(|| non_null(record.get("input")))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let system_text = if system_raw.is_null() {
+        String::new()
+    } else if let Value::String(s) = &system_raw {
+        s.clone()
+    } else {
+        extract_content_text(Some(&system_raw))
+    };
+    let tools_text = if tools_raw.is_null() {
+        String::new()
+    } else {
+        canonical_json(&tools_raw)
+    };
+    let system_tokens = estimate_tokens(&system_text) + estimate_tokens(&tools_text);
+
+    let messages = extract_messages(record);
+    let message_token_list: Vec<u64> = messages
+        .iter()
+        .map(|m| estimate_tokens(&format!("{}: {}", m.role, m.text)) + MESSAGE_OVERHEAD_TOKENS)
+        .collect();
+    let message_tokens: u64 = message_token_list.iter().sum();
+
+    let last_index: i64 = messages.len() as i64 - 1;
+    let prior_message_tokens: u64 = if last_index > 0 {
+        message_token_list[..last_index as usize].iter().sum()
+    } else {
+        0
+    };
+    let prefix_tokens = system_tokens + prior_message_tokens;
+    let prompt_tokens = system_tokens + message_tokens;
+
+    let mut step_hash: Option<String> = None;
+    if last_index >= 0 {
+        if let Some(last_message) = messages.get(last_index as usize) {
+            let normalized_step = normalize_step_text(&last_message.text);
+            if normalized_step.encode_utf16().count() >= config.loop_guard.min_step_chars as usize {
+                step_hash = Some(sha256_hex(&format!(
+                    "step:{}:{}:{}",
+                    model, last_message.role, normalized_step
+                )));
+            }
+        }
+    }
+
+    let empty_obj = Value::Object(serde_json::Map::new());
+    let record_value = if body.is_object() { body } else { &empty_obj };
+    let request_hash = sha256_hex(&format!("req:{}", canonical_json(record_value)));
+
+    let prefix_messages = if messages_raw.is_null() {
+        Value::Null
+    } else if let Value::Array(arr) = &messages_raw {
+        let keep = arr.len().saturating_sub(1);
+        Value::Array(arr[..keep].to_vec())
+    } else {
+        Value::Null
+    };
+    let mut prefix_obj = serde_json::Map::new();
+    prefix_obj.insert("model".to_string(), Value::String(model.clone()));
+    prefix_obj.insert("system".to_string(), system_raw.clone());
+    prefix_obj.insert("tools".to_string(), tools_raw.clone());
+    prefix_obj.insert("messages".to_string(), prefix_messages);
+    let prefix_hash = sha256_hex(&format!(
+        "prefix:{}",
+        canonical_json(&Value::Object(prefix_obj))
+    ));
+
+    let max_out_raw = non_null(record.get("max_tokens"))
+        .or_else(|| non_null(record.get("max_completion_tokens")))
+        .or_else(|| non_null(record.get("max_output_tokens")));
+    let max_output_tokens = match max_out_raw {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.floor() as u64),
+        _ => None,
+    };
+
+    let resolved = resolve_price(config, &model);
+    let estimated_input_cost_usd =
+        (prompt_tokens as f64 * resolved.price.input_per_m_tok) / 1_000_000.0;
+    let estimated_max_cost_usd = max_output_tokens.map(|max_out| {
+        estimated_input_cost_usd + (max_out as f64 * resolved.price.output_per_m_tok) / 1_000_000.0
+    });
+
+    RequestFeatures {
+        model,
+        stream: matches!(record.get("stream"), Some(Value::Bool(true))),
+        request_hash,
+        step_hash,
+        prefix_hash,
+        system_tokens,
+        message_tokens,
+        prefix_tokens,
+        prompt_tokens,
+        max_output_tokens,
+        estimated_input_cost_usd,
+        estimated_max_cost_usd,
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  verdicts                                  */
+/* -------------------------------------------------------------------------- */
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopCheck {
+    pub action: Action,
+    pub kind: Option<String>,
+    /// Highest repeat count observed (including the current request).
+    pub repeats: u64,
+    pub request_repeats: u64,
+    pub step_repeats: u64,
+    pub request_hash: String,
+    pub step_hash: Option<String>,
+    pub warn_threshold: u64,
+    pub block_threshold: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetUsage {
+    pub day_key: String,
+    pub month_key: String,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub day_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub day_cost_usd: f64,
+    pub day_requests: u64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub month_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub month_cost_usd: f64,
+    pub month_requests: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetRatios {
+    #[serde(serialize_with = "ser_js_f64")]
+    pub daily_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub monthly_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub daily_usd: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub monthly_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Projection {
+    #[serde(serialize_with = "ser_js_f64")]
+    pub tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetCheck {
+    pub action: Action,
+    pub reasons: Vec<DecisionReason>,
+    pub usage: BudgetUsage,
+    pub projected: Option<Projection>,
+    pub caps: BudgetCaps,
+    pub ratios: BudgetRatios,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightResult {
+    pub action: Action,
+    pub reasons: Vec<DecisionReason>,
+    pub features: RequestFeatures,
+    #[serde(rename = "loop")]
+    pub loop_check: LoopCheck,
+    pub budget: BudgetCheck,
+    pub now: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RecordOptions {
+    /// Raw provider usage object (normalized internally) for completed requests.
+    pub usage: Option<Value>,
+    /// Already-normalized usage (e.g. merged from an SSE stream); wins over `usage`.
+    pub normalized_usage: Option<NormalizedUsage>,
+    pub outcome: RecordOutcome,
+    pub http_status: Option<u16>,
+    pub now: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    pub ts: String,
+    pub day_key: String,
+    pub month_key: String,
+    pub model: String,
+    pub outcome: RecordOutcome,
+    pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub input_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub output_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cache_read_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cache_creation_tokens: f64,
+    pub cache_reported: bool,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cost_usd: f64,
+    #[serde(serialize_with = "ser_js_opt_f64")]
+    pub cache_hit_ratio: Option<f64>,
+    pub loop_action: Action,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub loop_repeats: f64,
+    pub duplicate_prefix: bool,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub prefix_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub prompt_tokens_est: f64,
+    pub request_hash: String,
+    pub prefix_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub requests: u64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestStats {
+    pub total: u64,
+    pub completed: u64,
+    pub blocked: u64,
+    pub errors: u64,
+    pub warned: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokensSnapshot {
+    #[serde(serialize_with = "ser_js_f64")]
+    pub input: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub output: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cache_read: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cache_creation: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub total: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheSnapshot {
+    pub reported: bool,
+    pub reported_requests: u64,
+    #[serde(serialize_with = "ser_js_opt_f64")]
+    pub hit_ratio: Option<f64>,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub read_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub creation_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub estimated_hit_ratio: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub estimated_read_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub estimated_creation_tokens: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateContext {
+    #[serde(serialize_with = "ser_js_f64")]
+    pub prefix_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub duplicate_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub duplicate_ratio: f64,
+    pub repeated_requests: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopsSnapshot {
+    pub detected: u64,
+    pub warned: u64,
+    pub blocked: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotBudget {
+    pub action: Action,
+    pub reasons: Vec<DecisionReason>,
+    pub usage: BudgetUsage,
+    pub caps: BudgetCaps,
+    pub ratios: BudgetRatios,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingSnapshot {
+    pub note: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinOpsSnapshot {
+    pub service: String,
+    pub version: String,
+    pub now: String,
+    pub request_stats: RequestStats,
+    pub tokens: TokensSnapshot,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cost_usd: f64,
+    pub cache: CacheSnapshot,
+    pub duplicate_context: DuplicateContext,
+    pub loops: LoopsSnapshot,
+    pub budget: SnapshotBudget,
+    pub by_model: BTreeMap<String, ModelUsage>,
+    pub pricing: PricingSnapshot,
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                   state                                    */
+/* -------------------------------------------------------------------------- */
+
+#[derive(Clone)]
+struct LoopEntry {
+    at: i64,
+    request_hash: String,
+    step_hash: Option<String>,
+}
+
+#[derive(Clone)]
+struct Bucket {
+    key: String,
+    tokens: f64,
+    cost_usd: f64,
+    requests: u64,
+}
+
+#[derive(Clone, Default)]
+struct Totals {
+    requests: u64,
+    completed: u64,
+    blocked: u64,
+    errors: u64,
+    warned: u64,
+    input_tokens: f64,
+    output_tokens: f64,
+    cache_read_tokens: f64,
+    cache_creation_tokens: f64,
+    tokens: f64,
+    cost_usd: f64,
+    reported_cache_requests: u64,
+    reported_prompt_tokens: f64,
+    reported_cache_read_tokens: f64,
+    reported_cache_creation_tokens: f64,
+    estimated_cache_read_tokens: f64,
+    estimated_cache_creation_tokens: f64,
+    prefix_tokens: f64,
+    duplicate_context_tokens: f64,
+    repeated_prefix_requests: u64,
+    loops_detected: u64,
+    loops_warned: u64,
+    loops_blocked: u64,
+}
+
+const PREFIX_TTL_MS: i64 = 30 * 60_000;
+const MAX_SEEN_PREFIXES: usize = 1000;
+
+/// Insertion-ordered map of prefixHash → last seen timestamp (oldest first).
+#[derive(Default)]
+struct PrefixMap {
+    map: HashMap<String, (i64, u64)>,
+    order: VecDeque<(String, u64)>,
+    seq: u64,
+}
+
+impl PrefixMap {
+    fn get(&self, key: &str) -> Option<i64> {
+        self.map.get(key).map(|(ts, _)| *ts)
+    }
+
+    fn touch(&mut self, key: String, ts: i64) {
+        self.seq += 1;
+        self.map.insert(key.clone(), (ts, self.seq));
+        self.order.push_back((key, self.seq));
+        while self.map.len() > MAX_SEEN_PREFIXES {
+            match self.order.pop_front() {
+                Some((k, seq)) => {
+                    if self.map.get(&k).map_or(false, |(_, s)| *s == seq) {
+                        self.map.remove(&k);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+struct EngineState {
+    day: Bucket,
+    month: Bucket,
+    totals: Totals,
+    by_model: BTreeMap<String, ModelUsage>,
+    loop_window: VecDeque<LoopEntry>,
+    seen_prefixes: PrefixMap,
+}
+
+pub struct FinOpsEngine {
+    pub config: CtxraConfig,
+    pub data_dir: PathBuf,
+    pub ledger_path: PathBuf,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    persist: bool,
+    on_error: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    state: Mutex<EngineState>,
+}
+
+pub struct FinOpsEngineOptions {
+    pub config: CtxraConfig,
+    /// Base for resolving relative dataDir / ledgerFile paths (default: current dir).
+    pub cwd: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub ledger_file: Option<PathBuf>,
+    pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    /// Set false to keep everything in memory (useful for `ctxra metrics` on a ledger).
+    pub persist: Option<bool>,
+    pub on_error: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+}
+
+fn resolve_from(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+impl FinOpsEngine {
+    pub fn new(config: CtxraConfig, cwd: impl Into<PathBuf>) -> Self {
+        FinOpsEngine::with_options(FinOpsEngineOptions {
+            config,
+            cwd: Some(cwd.into()),
+            data_dir: None,
+            ledger_file: None,
+            now: None,
+            persist: None,
+            on_error: None,
+        })
+    }
+
+    pub fn with_clock(
+        config: CtxraConfig,
+        cwd: impl Into<PathBuf>,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        FinOpsEngine::with_options(FinOpsEngineOptions {
+            config,
+            cwd: Some(cwd.into()),
+            data_dir: None,
+            ledger_file: None,
+            now: Some(now),
+            persist: None,
+            on_error: None,
+        })
+    }
+
+    pub fn with_options(options: FinOpsEngineOptions) -> Self {
+        let config = options.config;
+        let cwd = options
+            .cwd
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let data_dir = match &options.data_dir {
+            Some(d) => resolve_from(&cwd, d),
+            None => resolve_from(&cwd, Path::new(&config.data_dir)),
+        };
+        let ledger_path = match &options.ledger_file {
+            Some(f) => resolve_from(&cwd, f),
+            None => data_dir.join("usage.jsonl"),
+        };
+        let clock: Arc<dyn Fn() -> i64 + Send + Sync> =
+            options.now.unwrap_or_else(|| Arc::new(now_ms));
+        let on_error: Arc<dyn Fn(&str, &str) + Send + Sync> =
+            options.on_error.unwrap_or_else(|| Arc::new(|_, _| {}));
+
+        let now_ts = clock();
+        let state = EngineState {
+            day: Bucket {
+                key: day_key_of(now_ts),
+                tokens: 0.0,
+                cost_usd: 0.0,
+                requests: 0,
+            },
+            month: Bucket {
+                key: month_key_of(now_ts),
+                tokens: 0.0,
+                cost_usd: 0.0,
+                requests: 0,
+            },
+            totals: Totals::default(),
+            by_model: BTreeMap::new(),
+            loop_window: VecDeque::new(),
+            seen_prefixes: PrefixMap::default(),
+        };
+
+        let engine = FinOpsEngine {
+            config,
+            data_dir,
+            ledger_path,
+            clock,
+            persist: options.persist.unwrap_or(true),
+            on_error,
+            state: Mutex::new(state),
+        };
+        engine.load_ledger();
+        engine
+    }
+
+    /* ----------------------------- preflight ----------------------------- */
+
+    /// Evaluate a request before it is sent upstream: updates the loop window,
+    /// projects usage against the budget caps, and returns allow / warn / block
+    /// with human-readable reasons.
+    pub fn preflight(&self, body: &Value) -> PreflightResult {
+        let now = (self.clock)();
+        let mut st = self.state.lock().unwrap();
+        self.roll_periods(&mut st, now);
+
+        let features = extract_request_features(body, &self.config);
+        let loop_check = self.check_loop(&mut st, &features, now);
+        let budget = self.evaluate_budget(
+            &st,
+            Some(Projection {
+                tokens: features.prompt_tokens as f64,
+                cost_usd: features.estimated_input_cost_usd,
+            }),
+        );
+
+        let mut reasons: Vec<DecisionReason> = Vec::new();
+        if loop_check.action != Action::Allow {
+            if let Some(kind) = &loop_check.kind {
+                let noun = if kind == "step" {
+                    "tool call / step"
+                } else {
+                    "request"
+                };
+                let action = loop_check.action;
+                reasons.push(DecisionReason {
+                    code: if kind == "step" { "loop_step_repeat" } else { "loop_request_repeat" }.to_string(),
+                    action,
+                    message: if action == Action::Block {
+                        format!(
+                            "Identical {} repeated {} times within the loop window — blocked to stop a runaway loop",
+                            noun, loop_check.repeats
+                        )
+                    } else {
+                        format!(
+                            "Identical {} repeated {} times within the loop window",
+                            noun, loop_check.repeats
+                        )
+                    },
+                });
+            }
+        }
+        reasons.extend(budget.reasons.iter().cloned());
+
+        let action = if reasons.iter().any(|r| r.action == Action::Block) {
+            Action::Block
+        } else if reasons.iter().any(|r| r.action == Action::Warn) {
+            Action::Warn
+        } else {
+            Action::Allow
+        };
+
+        PreflightResult {
+            action,
+            reasons,
+            features,
+            loop_check,
+            budget,
+            now,
+        }
+    }
+
+    fn check_loop(&self, st: &mut EngineState, features: &RequestFeatures, now: i64) -> LoopCheck {
+        let cfg = &self.config.loop_guard;
+        let base = LoopCheck {
+            action: Action::Allow,
+            kind: None,
+            repeats: 1,
+            request_repeats: 1,
+            step_repeats: 0,
+            request_hash: features.request_hash.clone(),
+            step_hash: features.step_hash.clone(),
+            warn_threshold: cfg.repeat_threshold,
+            block_threshold: cfg.block_threshold,
+        };
+        if !cfg.enabled {
+            return base;
+        }
+
+        let ttl = cfg.ttl_ms;
+        st.loop_window
+            .retain(|entry| (now - entry.at) as f64 <= ttl);
+        let window_size = cfg.window_size as usize;
+        while st.loop_window.len() > window_size {
+            st.loop_window.pop_front();
+        }
+
+        let mut request_matches: u64 = 0;
+        let mut step_matches: u64 = 0;
+        for entry in &st.loop_window {
+            if entry.request_hash == features.request_hash {
+                request_matches += 1;
+            }
+            if let Some(step_hash) = &features.step_hash {
+                if entry.step_hash.as_deref() == Some(step_hash.as_str()) {
+                    step_matches += 1;
+                }
+            }
+        }
+        let request_repeats = request_matches + 1;
+        let step_repeats = if features.step_hash.is_none() {
+            0
+        } else {
+            step_matches + 1
+        };
+
+        st.loop_window.push_back(LoopEntry {
+            at: now,
+            request_hash: features.request_hash.clone(),
+            step_hash: features.step_hash.clone(),
+        });
+        while st.loop_window.len() > window_size {
+            st.loop_window.pop_front();
+        }
+
+        let mut kind: Option<String> = None;
+        let mut repeats: u64 = 1;
+        if request_repeats >= cfg.repeat_threshold || step_repeats >= cfg.repeat_threshold {
+            kind = Some(
+                if step_repeats > request_repeats {
+                    "step"
+                } else {
+                    "request"
+                }
+                .to_string(),
+            );
+            repeats = request_repeats.max(step_repeats);
+        }
+
+        let action = if repeats >= cfg.block_threshold {
+            Action::Block
+        } else if repeats >= cfg.repeat_threshold {
+            Action::Warn
+        } else {
+            Action::Allow
+        };
+
+        LoopCheck {
+            action,
+            kind,
+            repeats,
+            request_repeats,
+            step_repeats,
+            ..base
+        }
+    }
+
+    fn evaluate_budget(&self, st: &EngineState, projected: Option<Projection>) -> BudgetCheck {
+        let caps = &self.config.budgets;
+        let proj_tokens = projected.as_ref().map_or(0.0, |p| p.tokens);
+        let proj_cost = projected.as_ref().map_or(0.0, |p| p.cost_usd);
+
+        let day_tokens = st.day.tokens + proj_tokens;
+        let month_tokens = st.month.tokens + proj_tokens;
+        let day_usd = st.day.cost_usd + proj_cost;
+        let month_usd = st.month.cost_usd + proj_cost;
+
+        let ratio_of = |used: f64, cap: f64| -> f64 {
+            if cap <= 0.0 {
+                if used > 0.0 {
+                    f64::INFINITY
+                } else {
+                    0.0
+                }
+            } else {
+                used / cap
+            }
+        };
+
+        let ratios = BudgetRatios {
+            daily_tokens: ratio_of(day_tokens, caps.daily_tokens),
+            monthly_tokens: ratio_of(month_tokens, caps.monthly_tokens),
+            daily_usd: ratio_of(day_usd, caps.daily_usd),
+            monthly_usd: ratio_of(month_usd, caps.monthly_usd),
+        };
+
+        struct Dim {
+            code: &'static str,
+            label: &'static str,
+            used: f64,
+            cap: f64,
+            is_usd: bool,
+            ratio: f64,
+        }
+        let dims = [
+            Dim {
+                code: "daily_tokens_cap",
+                label: "daily token",
+                used: day_tokens,
+                cap: caps.daily_tokens,
+                is_usd: false,
+                ratio: ratios.daily_tokens,
+            },
+            Dim {
+                code: "monthly_tokens_cap",
+                label: "monthly token",
+                used: month_tokens,
+                cap: caps.monthly_tokens,
+                is_usd: false,
+                ratio: ratios.monthly_tokens,
+            },
+            Dim {
+                code: "daily_usd_cap",
+                label: "daily USD",
+                used: day_usd,
+                cap: caps.daily_usd,
+                is_usd: true,
+                ratio: ratios.daily_usd,
+            },
+            Dim {
+                code: "monthly_usd_cap",
+                label: "monthly USD",
+                used: month_usd,
+                cap: caps.monthly_usd,
+                is_usd: true,
+                ratio: ratios.monthly_usd,
+            },
+        ];
+
+        let mut reasons: Vec<DecisionReason> = Vec::new();
+        for dim in dims.iter() {
+            if dim.used > dim.cap {
+                reasons.push(DecisionReason {
+                    code: dim.code.to_string(),
+                    action: Action::Block,
+                    message: format!(
+                        "{} cap reached: {} would exceed the {} cap",
+                        dim.label,
+                        fmt_amount(dim.is_usd, dim.used),
+                        fmt_amount(dim.is_usd, dim.cap)
+                    ),
+                });
+            } else if dim.ratio >= caps.warn_ratio {
+                reasons.push(DecisionReason {
+                    code: dim.code.to_string(),
+                    action: Action::Warn,
+                    message: format!(
+                        "{} budget at {:.0}% ({} / {})",
+                        dim.label,
+                        dim.ratio * 100.0,
+                        fmt_amount(dim.is_usd, dim.used),
+                        fmt_amount(dim.is_usd, dim.cap)
+                    ),
+                });
+            }
+        }
+
+        let action = if reasons.iter().any(|r| r.action == Action::Block) {
+            Action::Block
+        } else if reasons.iter().any(|r| r.action == Action::Warn) {
+            Action::Warn
+        } else {
+            Action::Allow
+        };
+
+        BudgetCheck {
+            action,
+            reasons,
+            usage: BudgetUsage {
+                day_key: st.day.key.clone(),
+                month_key: st.month.key.clone(),
+                day_tokens: st.day.tokens,
+                day_cost_usd: st.day.cost_usd,
+                day_requests: st.day.requests,
+                month_tokens: st.month.tokens,
+                month_cost_usd: st.month.cost_usd,
+                month_requests: st.month.requests,
+            },
+            projected,
+            caps: caps.clone(),
+            ratios,
+        }
+    }
+
+    /* ------------------------------- record ------------------------------- */
+
+    /// Record the outcome of a request that went through `preflight`, update the
+    /// aggregates, and append one line to the JSONL ledger.
+    pub fn record(&self, decision: &PreflightResult, options: RecordOptions) -> UsageRecord {
+        let now = options.now.unwrap_or_else(|| (self.clock)());
+        let mut st = self.state.lock().unwrap();
+        self.roll_periods(&mut st, now);
+
+        let features = &decision.features;
+        let price = resolve_price(&self.config, &features.model).price;
+        let usage = if options.outcome == RecordOutcome::Completed {
+            options
+                .normalized_usage
+                .clone()
+                .unwrap_or_else(|| normalize_usage(options.usage.as_ref()))
+        } else {
+            NormalizedUsage::zero()
+        };
+
+        let cost_usd = compute_cost_usd_for(&price, &usage);
+        let tokens = usage.input_tokens
+            + usage.output_tokens
+            + usage.cache_read_tokens
+            + usage.cache_creation_tokens;
+
+        let reported_prompt =
+            usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens;
+        let cache_hit_ratio = if usage.cache_reported && reported_prompt > 0 {
+            Some(usage.cache_read_tokens as f64 / reported_prompt as f64)
+        } else {
+            None
+        };
+
+        let mut duplicate_prefix = false;
+        let mut prefix_tokens: u64 = 0;
+        if options.outcome == RecordOutcome::Completed && features.prefix_tokens > 0 {
+            prefix_tokens = features.prefix_tokens;
+            let seen_at = st.seen_prefixes.get(&features.prefix_hash);
+            duplicate_prefix = seen_at.map_or(false, |at| now - at <= PREFIX_TTL_MS);
+            st.seen_prefixes.touch(features.prefix_hash.clone(), now);
+        }
+
+        let record = UsageRecord {
+            ts: iso_string(now),
+            day_key: day_key_of(now),
+            month_key: month_key_of(now),
+            model: features.model.clone(),
+            outcome: options.outcome,
+            action: decision.action,
+            http_status: options.http_status,
+            tokens: tokens as f64,
+            input_tokens: usage.input_tokens as f64,
+            output_tokens: usage.output_tokens as f64,
+            cache_read_tokens: usage.cache_read_tokens as f64,
+            cache_creation_tokens: usage.cache_creation_tokens as f64,
+            cache_reported: usage.cache_reported,
+            cost_usd: round_to(cost_usd, 10),
+            cache_hit_ratio,
+            loop_action: decision.loop_check.action,
+            loop_repeats: decision.loop_check.repeats as f64,
+            duplicate_prefix,
+            prefix_tokens: prefix_tokens as f64,
+            prompt_tokens_est: features.prompt_tokens as f64,
+            request_hash: features.request_hash.clone(),
+            prefix_hash: features.prefix_hash.clone(),
+        };
+
+        self.accumulate(&mut st, &record);
+        if self.persist {
+            self.append_ledger(&record);
+        }
+        record
+    }
+
+    fn accumulate(&self, st: &mut EngineState, record: &UsageRecord) {
+        let t = &mut st.totals;
+        t.requests += 1;
+        match record.outcome {
+            RecordOutcome::Blocked => t.blocked += 1,
+            RecordOutcome::Error => t.errors += 1,
+            RecordOutcome::Completed => t.completed += 1,
+        }
+        if record.action == Action::Warn && record.outcome != RecordOutcome::Blocked {
+            t.warned += 1;
+        }
+
+        t.input_tokens += record.input_tokens;
+        t.output_tokens += record.output_tokens;
+        t.cache_read_tokens += record.cache_read_tokens;
+        t.cache_creation_tokens += record.cache_creation_tokens;
+        t.tokens += record.tokens;
+        t.cost_usd += record.cost_usd;
+
+        if record.cache_reported {
+            t.reported_cache_requests += 1;
+            t.reported_cache_read_tokens += record.cache_read_tokens;
+            t.reported_cache_creation_tokens += record.cache_creation_tokens;
+            t.reported_prompt_tokens +=
+                record.input_tokens + record.cache_read_tokens + record.cache_creation_tokens;
+        }
+
+        if record.prefix_tokens > 0.0 {
+            t.prefix_tokens += record.prefix_tokens;
+            if record.duplicate_prefix {
+                t.duplicate_context_tokens += record.prefix_tokens;
+                t.repeated_prefix_requests += 1;
+                t.estimated_cache_read_tokens += record.prefix_tokens;
+            } else {
+                t.estimated_cache_creation_tokens += record.prefix_tokens;
+            }
+        }
+
+        if record.loop_action == Action::Warn {
+            t.loops_detected += 1;
+            t.loops_warned += 1;
+        } else if record.loop_action == Action::Block {
+            t.loops_detected += 1;
+            t.loops_blocked += 1;
+        }
+
+        if record.day_key == st.day.key {
+            st.day.tokens += record.tokens;
+            st.day.cost_usd += record.cost_usd;
+            st.day.requests += 1;
+        }
+        if record.month_key == st.month.key {
+            st.month.tokens += record.tokens;
+            st.month.cost_usd += record.cost_usd;
+            st.month.requests += 1;
+        }
+
+        let model = st
+            .by_model
+            .entry(record.model.clone())
+            .or_insert(ModelUsage {
+                requests: 0,
+                tokens: 0.0,
+                cost_usd: 0.0,
+            });
+        model.requests += 1;
+        model.tokens += record.tokens;
+        model.cost_usd += record.cost_usd;
+    }
+
+    fn append_ledger(&self, record: &UsageRecord) {
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = self.ledger_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.ledger_path)?;
+            let line = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_string());
+            file.write_all(format!("{}\n", line).as_bytes())?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            (self.on_error)(
+                &error.to_string(),
+                &format!("append ledger {}", self.ledger_path.display()),
+            );
+        }
+    }
+
+    fn load_ledger(&self) {
+        let raw = match fs::read_to_string(&self.ledger_path) {
+            Ok(r) => r,
+            Err(error) => {
+                if self.ledger_path.exists() {
+                    (self.on_error)(
+                        &error.to_string(),
+                        &format!("read ledger {}", self.ledger_path.display()),
+                    );
+                }
+                return;
+            }
+        };
+        let mut st = self.state.lock().unwrap();
+        for line in raw.split('\n') {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue, // skip a torn line rather than failing the whole engine
+            };
+            let record = match parse_usage_record(&parsed) {
+                Some(r) => r,
+                None => continue,
+            };
+            self.accumulate(&mut st, &record);
+            if record.outcome == RecordOutcome::Completed
+                && record.prefix_tokens > 0.0
+                && !record.prefix_hash.is_empty()
+            {
+                let ts_ms = parse_iso_ms(&record.ts).unwrap_or(0);
+                st.seen_prefixes.touch(record.prefix_hash.clone(), ts_ms);
+            }
+        }
+    }
+
+    fn roll_periods(&self, st: &mut EngineState, now_ts: i64) {
+        let dk = day_key_of(now_ts);
+        if dk != st.day.key {
+            st.day = Bucket {
+                key: dk,
+                tokens: 0.0,
+                cost_usd: 0.0,
+                requests: 0,
+            };
+        }
+        let mk = month_key_of(now_ts);
+        if mk != st.month.key {
+            st.month = Bucket {
+                key: mk,
+                tokens: 0.0,
+                cost_usd: 0.0,
+                requests: 0,
+            };
+        }
+    }
+
+    /* ------------------------------ snapshot ------------------------------ */
+
+    /// Current budget verdict without any projection (what the dashboard shows).
+    pub fn budget_status(&self) -> BudgetCheck {
+        let now = (self.clock)();
+        let mut st = self.state.lock().unwrap();
+        self.roll_periods(&mut st, now);
+        self.evaluate_budget(&st, None)
+    }
+
+    pub fn snapshot(&self) -> FinOpsSnapshot {
+        let now = (self.clock)();
+        let mut st = self.state.lock().unwrap();
+        self.roll_periods(&mut st, now);
+        let budget = self.evaluate_budget(&st, None);
+        let t = st.totals.clone();
+
+        let reported_prompt = t.reported_prompt_tokens;
+        let hit_ratio = if t.reported_cache_requests > 0 && reported_prompt > 0.0 {
+            Some(t.reported_cache_read_tokens / reported_prompt)
+        } else {
+            None
+        };
+        let estimated_total = t.estimated_cache_read_tokens + t.estimated_cache_creation_tokens;
+        let estimated_hit_ratio = if estimated_total > 0.0 {
+            t.estimated_cache_read_tokens / estimated_total
+        } else {
+            0.0
+        };
+        let duplicate_ratio = if t.prefix_tokens > 0.0 {
+            t.duplicate_context_tokens / t.prefix_tokens
+        } else {
+            0.0
+        };
+
+        let mut by_model: BTreeMap<String, ModelUsage> = BTreeMap::new();
+        for (model, usage) in st.by_model.iter() {
+            by_model.insert(model.clone(), usage.clone());
+        }
+
+        FinOpsSnapshot {
+            service: "ctxra".to_string(),
+            version: CTXRA_VERSION.to_string(),
+            now: iso_string(now),
+            request_stats: RequestStats {
+                total: t.requests,
+                completed: t.completed,
+                blocked: t.blocked,
+                errors: t.errors,
+                warned: t.warned,
+            },
+            tokens: TokensSnapshot {
+                input: t.input_tokens,
+                output: t.output_tokens,
+                cache_read: t.cache_read_tokens,
+                cache_creation: t.cache_creation_tokens,
+                total: t.tokens,
+            },
+            cost_usd: t.cost_usd,
+            cache: CacheSnapshot {
+                reported: t.reported_cache_requests > 0,
+                reported_requests: t.reported_cache_requests,
+                hit_ratio,
+                read_tokens: t.reported_cache_read_tokens,
+                creation_tokens: t.reported_cache_creation_tokens,
+                estimated_hit_ratio,
+                estimated_read_tokens: t.estimated_cache_read_tokens,
+                estimated_creation_tokens: t.estimated_cache_creation_tokens,
+            },
+            duplicate_context: DuplicateContext {
+                prefix_tokens: t.prefix_tokens,
+                duplicate_tokens: t.duplicate_context_tokens,
+                duplicate_ratio,
+                repeated_requests: t.repeated_prefix_requests,
+            },
+            loops: LoopsSnapshot {
+                detected: t.loops_detected,
+                warned: t.loops_warned,
+                blocked: t.loops_blocked,
+            },
+            budget: SnapshotBudget {
+                action: budget.action,
+                reasons: budget.reasons,
+                usage: budget.usage,
+                caps: budget.caps,
+                ratios: budget.ratios,
+            },
+            by_model,
+            pricing: PricingSnapshot {
+                note: PRICING_NOTE.to_string(),
+                models: self.config.prices.keys().cloned().collect(),
+            },
+        }
+    }
+}
+
+fn round_to(value: f64, decimals: i32) -> f64 {
+    let factor = 10f64.powi(decimals);
+    (value * factor).round() / factor
+}
+
+fn num_or_zero(value: Option<&Value>) -> f64 {
+    match value {
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f.is_finite() && f >= 0.0 => f,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
+    let obj = raw.as_object()?;
+    let ts = obj.get("ts")?.as_str()?.to_string();
+    let ts_ms = parse_iso_ms(&ts)?;
+
+    let outcome = match obj.get("outcome").and_then(|v| v.as_str()) {
+        Some("blocked") => RecordOutcome::Blocked,
+        Some("error") => RecordOutcome::Error,
+        _ => RecordOutcome::Completed,
+    };
+    let action = match obj.get("action").and_then(|v| v.as_str()) {
+        Some("block") => Action::Block,
+        Some("warn") => Action::Warn,
+        _ => Action::Allow,
+    };
+    let loop_action = match obj.get("loopAction").and_then(|v| v.as_str()) {
+        Some("block") => Action::Block,
+        Some("warn") => Action::Warn,
+        _ => Action::Allow,
+    };
+    let day_key = obj
+        .get("dayKey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| day_key_of(ts_ms));
+    let month_key = obj
+        .get("monthKey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| month_key_of(ts_ms));
+    let model = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let http_status = obj
+        .get("httpStatus")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u16);
+
+    Some(UsageRecord {
+        ts,
+        day_key,
+        month_key,
+        model,
+        outcome,
+        action,
+        http_status,
+        tokens: num_or_zero(obj.get("tokens")),
+        input_tokens: num_or_zero(obj.get("inputTokens")),
+        output_tokens: num_or_zero(obj.get("outputTokens")),
+        cache_read_tokens: num_or_zero(obj.get("cacheReadTokens")),
+        cache_creation_tokens: num_or_zero(obj.get("cacheCreationTokens")),
+        cache_reported: matches!(obj.get("cacheReported"), Some(Value::Bool(true))),
+        cost_usd: num_or_zero(obj.get("costUsd")),
+        cache_hit_ratio: obj.get("cacheHitRatio").and_then(|v| v.as_f64()),
+        loop_action,
+        loop_repeats: num_or_zero(obj.get("loopRepeats")),
+        duplicate_prefix: matches!(obj.get("duplicatePrefix"), Some(Value::Bool(true))),
+        prefix_tokens: num_or_zero(obj.get("prefixTokens")),
+        prompt_tokens_est: num_or_zero(obj.get("promptTokensEst")),
+        request_hash: obj
+            .get("requestHash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        prefix_hash: obj
+            .get("prefixHash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{default_config, merge_config};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    const FIXED: i64 = 1_798_590_600_000; // 2026-12-30T00:30:00.000Z
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ctxra-finops-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_with(overrides: Value) -> CtxraConfig {
+        merge_config(&default_config(), &overrides, "test").unwrap()
+    }
+
+    fn engine_for(
+        overrides: Value,
+        now: Option<Arc<AtomicI64>>,
+        cwd: Option<PathBuf>,
+    ) -> FinOpsEngine {
+        let clock: Arc<dyn Fn() -> i64 + Send + Sync> = match now {
+            Some(cell) => Arc::new(move || cell.load(Ordering::SeqCst)),
+            None => Arc::new(|| FIXED),
+        };
+        let dir = cwd.unwrap_or_else(|| temp_dir("engine"));
+        FinOpsEngine::with_options(FinOpsEngineOptions {
+            config: config_with(overrides),
+            cwd: Some(dir),
+            data_dir: None,
+            ledger_file: None,
+            now: Some(clock),
+            persist: None,
+            on_error: None,
+        })
+    }
+
+    fn body(messages: Value, extra: Value) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("model".into(), json!("claude-sonnet-4-5"));
+        map.insert("max_tokens".into(), json!(1024));
+        map.insert(
+            "system".into(),
+            json!("You are a careful coding agent. ".repeat(10)),
+        );
+        map.insert("messages".into(), messages);
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(map)
+    }
+
+    /* --------------------------------- usage --------------------------------- */
+
+    #[test]
+    fn normalize_usage_anthropic_fields() {
+        let usage = normalize_usage(Some(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_input_tokens": 8000,
+            "cache_creation_input_tokens": 500,
+        })));
+        assert_eq!(
+            usage,
+            NormalizedUsage {
+                input_tokens: 1000,
+                output_tokens: 200,
+                cache_read_tokens: 8000,
+                cache_creation_tokens: 500,
+                cache_reported: true,
+            }
+        );
+    }
+
+    #[test]
+    fn normalize_usage_openai_subtracts_cached_tokens() {
+        let usage = normalize_usage(Some(&json!({
+            "prompt_tokens": 1200,
+            "completion_tokens": 300,
+            "prompt_tokens_details": {"cached_tokens": 1000},
+        })));
+        assert_eq!(usage.input_tokens, 200);
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.cache_read_tokens, 1000);
+        assert!(usage.cache_reported);
+    }
+
+    #[test]
+    fn normalize_usage_responses_and_garbage() {
+        let responses = normalize_usage(Some(&json!({
+            "input_tokens": 500,
+            "output_tokens": 50,
+            "input_tokens_details": {"cached_tokens": 100},
+        })));
+        assert_eq!(responses.input_tokens, 400);
+        assert_eq!(responses.cache_read_tokens, 100);
+
+        assert_eq!(normalize_usage(None), NormalizedUsage::zero());
+        assert_eq!(
+            normalize_usage(Some(&json!({"input_tokens": "nope"}))).input_tokens,
+            0
+        );
+    }
+
+    #[test]
+    fn compute_cost_applies_per_mtok_prices_including_cache_rows() {
+        let price = ModelPrice {
+            input_per_m_tok: 3.0,
+            output_per_m_tok: 15.0,
+            cache_read_per_m_tok: 0.3,
+            cache_write_per_m_tok: 3.75,
+        };
+        let cost = compute_cost_usd(&price, 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        assert_eq!((cost * 1e6).round() / 1e6, 22.05);
+    }
+
+    /* ---------------------------- request features ---------------------------- */
+
+    #[test]
+    fn extract_features_counts_system_tools_and_messages_separately() {
+        let config = default_config();
+        let features = extract_request_features(
+            &body(
+                json!([
+                    {"role": "user", "content": "first message"},
+                    {"role": "assistant", "content": "second message about the proxy handler"}
+                ]),
+                json!({"tools": [{"name": "Read", "input_schema": {"type": "object"}}]}),
+            ),
+            &config,
+        );
+        assert_eq!(features.model, "claude-sonnet-4-5");
+        assert!(features.system_tokens > 0);
+        assert!(features.message_tokens > 0);
+        assert_eq!(
+            features.prompt_tokens,
+            features.system_tokens + features.message_tokens
+        );
+        assert!(features.prefix_tokens > features.system_tokens);
+        assert!(features.prefix_tokens < features.prompt_tokens);
+        assert_eq!(features.max_output_tokens, Some(1024));
+        assert!(features.estimated_max_cost_usd.unwrap() > features.estimated_input_cost_usd);
+        assert_eq!(features.request_hash.len(), 64);
+        assert_eq!(features.prefix_hash.len(), 64);
+        assert!(features.step_hash.is_some());
+    }
+
+    #[test]
+    fn extract_features_identical_bodies_hash_identically() {
+        let config = default_config();
+        let a = extract_request_features(
+            &body(
+                json!([{"role": "user", "content": "hello world, please continue"}]),
+                json!({}),
+            ),
+            &config,
+        );
+        let b = extract_request_features(
+            &body(
+                json!([{"role": "user", "content": "hello world, please continue"}]),
+                json!({}),
+            ),
+            &config,
+        );
+        assert_eq!(a.request_hash, b.request_hash);
+        assert_eq!(a.step_hash, b.step_hash);
+    }
+
+    #[test]
+    fn extract_features_tiny_last_messages_are_not_steps() {
+        let config = default_config();
+        let features = extract_request_features(
+            &json!({
+                "model": "gpt-5-codex",
+                "input": [
+                    {"role": "system", "content": "system prompt"},
+                    {"role": "user", "content": "ok"}
+                ]
+            }),
+            &config,
+        );
+        assert_eq!(features.model, "gpt-5-codex");
+        assert!(features.step_hash.is_none());
+        assert!(features.prompt_tokens > 0);
+    }
+
+    #[test]
+    fn extract_features_unknown_models_still_meter() {
+        let features = extract_request_features(
+            &json!({"model": "my-local-llm", "messages": [{"role": "user", "content": "hi there"}]}),
+            &default_config(),
+        );
+        assert_eq!(features.model, "my-local-llm");
+        assert!(features.estimated_input_cost_usd > 0.0);
+    }
+
+    /* ------------------------------- loop guard ------------------------------- */
+
+    #[test]
+    fn loop_guard_warns_at_threshold_and_blocks_at_cap() {
+        let engine = engine_for(json!({}), None, None);
+        let same = body(
+            json!([{"role": "user", "content": "run the tests again please"}]),
+            json!({}),
+        );
+
+        let first = engine.preflight(&same);
+        assert_eq!(first.action, Action::Allow);
+        assert_eq!(first.loop_check.request_repeats, 1);
+        assert_eq!(first.loop_check.kind, None);
+
+        engine.preflight(&same);
+        let third = engine.preflight(&same);
+        assert_eq!(third.loop_check.request_repeats, 3);
+        assert_eq!(third.loop_check.kind.as_deref(), Some("request"));
+        assert_eq!(third.action, Action::Warn);
+        assert!(third
+            .reasons
+            .iter()
+            .any(|r| r.code == "loop_request_repeat" && r.action == Action::Warn));
+
+        engine.preflight(&same);
+        let fifth = engine.preflight(&same);
+        assert_eq!(fifth.loop_check.request_repeats, 5);
+        assert_eq!(fifth.action, Action::Block);
+        assert!(fifth
+            .reasons
+            .iter()
+            .any(|r| r.code == "loop_request_repeat" && r.action == Action::Block));
+    }
+
+    #[test]
+    fn loop_guard_catches_repeated_tool_calls() {
+        let engine = engine_for(json!({}), None, None);
+        let step = "Read(src/proxy/server.ts) — read the whole file to find the bug";
+        let attempt = |context: String| {
+            body(
+                json!([
+                    {"role": "user", "content": context},
+                    {"role": "assistant", "content": "looking into it"},
+                    {"role": "user", "content": step}
+                ]),
+                json!({}),
+            )
+        };
+        for i in 0..2 {
+            engine.preflight(&attempt(format!("attempt {i} with different context")));
+        }
+        let result = engine.preflight(&attempt("attempt 2 with different context".to_string()));
+
+        assert_eq!(result.loop_check.request_repeats, 1);
+        assert_eq!(result.loop_check.step_repeats, 3);
+        assert_eq!(result.loop_check.kind.as_deref(), Some("step"));
+        assert_eq!(result.action, Action::Warn);
+    }
+
+    #[test]
+    fn loop_guard_can_be_disabled() {
+        let engine = engine_for(json!({"loopGuard": {"enabled": false}}), None, None);
+        let same = body(
+            json!([{"role": "user", "content": "again and again and again"}]),
+            json!({}),
+        );
+        for _ in 0..8 {
+            let result = engine.preflight(&same);
+            assert_eq!(result.action, Action::Allow);
+            assert_eq!(result.loop_check.action, Action::Allow);
+        }
+    }
+
+    #[test]
+    fn loop_guard_entries_older_than_ttl_leave_the_window() {
+        let now = Arc::new(AtomicI64::new(FIXED));
+        let engine = engine_for(
+            json!({"loopGuard": {"ttlMs": 60_000}}),
+            Some(now.clone()),
+            None,
+        );
+        let same = body(
+            json!([{"role": "user", "content": "the same request text over and over"}]),
+            json!({}),
+        );
+        engine.preflight(&same);
+        engine.preflight(&same);
+        now.fetch_add(120_000, Ordering::SeqCst);
+        let after = engine.preflight(&same);
+        assert_eq!(after.loop_check.request_repeats, 1);
+        assert_eq!(after.action, Action::Allow);
+    }
+
+    /* --------------------------------- budgets -------------------------------- */
+
+    #[test]
+    fn budget_warns_at_warn_ratio_and_blocks_when_token_cap_exceeded() {
+        let engine = engine_for(
+            json!({"budgets": {"dailyTokens": 300, "monthlyTokens": 10_000_000, "warnRatio": 0.8}}),
+            None,
+            None,
+        );
+        let small = body(
+            json!([{"role": "user", "content": "short"}]),
+            json!({"system": "small system prompt"}),
+        );
+        let big = body(
+            json!([{"role": "user", "content": "x".repeat(4000)}]),
+            json!({}),
+        );
+
+        let d = engine.preflight(&small);
+        engine.record(
+            &d,
+            RecordOptions {
+                outcome: RecordOutcome::Completed,
+                usage: Some(json!({"input_tokens": 200, "output_tokens": 60})),
+                ..Default::default()
+            },
+        );
+
+        let warn = engine.preflight(&body(
+            json!([{"role": "user", "content": "y".repeat(120)}]),
+            json!({"system": "s"}),
+        ));
+        assert_eq!(warn.action, Action::Warn);
+        assert!(warn
+            .reasons
+            .iter()
+            .any(|r| r.code == "daily_tokens_cap" && r.action == Action::Warn));
+
+        let blocked = engine.preflight(&big);
+        assert_eq!(blocked.action, Action::Block);
+        assert!(blocked
+            .reasons
+            .iter()
+            .any(|r| r.code == "daily_tokens_cap" && r.action == Action::Block));
+    }
+
+    #[test]
+    fn usd_caps_block_on_projected_prompt_cost() {
+        let engine = engine_for(
+            json!({"budgets": {"dailyUsd": 0.001, "dailyTokens": 10_000_000, "warnRatio": 0.9}}),
+            None,
+            None,
+        );
+        let result = engine.preflight(&json!({
+            "model": "claude-opus-4-5",
+            "messages": [{"role": "user", "content": "z".repeat(8000)}]
+        }));
+        assert_eq!(result.action, Action::Block);
+        assert!(result
+            .reasons
+            .iter()
+            .any(|r| r.code == "daily_usd_cap" && r.action == Action::Block));
+    }
+
+    #[test]
+    fn budget_status_resets_at_the_local_day_boundary() {
+        let now = Arc::new(AtomicI64::new(
+            parse_iso_ms("2026-12-30T14:00:00.000Z").unwrap(),
+        ));
+        let engine = engine_for(
+            json!({"budgets": {"dailyUsd": 10, "dailyTokens": 1000}}),
+            Some(now.clone()),
+            None,
+        );
+        let d = engine.preflight(&body(json!([{"role": "user", "content": "hi"}]), json!({})));
+        engine.record(
+            &d,
+            RecordOptions {
+                outcome: RecordOutcome::Completed,
+                usage: Some(json!({"input_tokens": 500, "output_tokens": 100})),
+                ..Default::default()
+            },
+        );
+
+        let before = engine.budget_status();
+        assert_eq!(before.usage.day_tokens, 600.0);
+        assert!(before.ratios.daily_tokens > 0.5);
+        assert_eq!(before.usage.day_key, day_key_of(now.load(Ordering::SeqCst)));
+
+        now.fetch_add(24 * 3600_000, Ordering::SeqCst);
+        let after = engine.budget_status();
+        assert_eq!(after.usage.day_tokens, 0.0);
+        assert_eq!(after.usage.day_key, day_key_of(now.load(Ordering::SeqCst)));
+        assert_ne!(after.usage.day_key, before.usage.day_key);
+        assert_eq!(
+            after.usage.month_key,
+            month_key_of(now.load(Ordering::SeqCst))
+        );
+    }
+
+    /* -------------------------------- recording ------------------------------- */
+
+    #[test]
+    fn record_accumulates_tokens_cost_cache_ratio_and_per_model_usage() {
+        let engine = engine_for(json!({}), None, None);
+        let request = body(
+            json!([{"role": "user", "content": "please implement the feature"}]),
+            json!({}),
+        );
+        let decision = engine.preflight(&request);
+        let record = engine.record(&decision, RecordOptions {
+            outcome: RecordOutcome::Completed,
+            http_status: Some(200),
+            usage: Some(json!({"input_tokens": 1000, "output_tokens": 500, "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 0})),
+            ..Default::default()
+        });
+
+        assert_eq!(record.outcome, RecordOutcome::Completed);
+        assert_eq!(record.tokens, 4500.0);
+        assert!(record.cache_reported);
+        assert_eq!(record.cache_hit_ratio, Some(0.75));
+        assert!(record.cost_usd > 0.0);
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.request_stats.total, 1);
+        assert_eq!(snap.request_stats.completed, 1);
+        assert_eq!(snap.tokens.total, 4500.0);
+        assert_eq!(snap.tokens.cache_read, 3000.0);
+        assert!(snap.cache.reported);
+        assert_eq!(snap.cache.hit_ratio, Some(0.75));
+        assert_eq!(snap.by_model["claude-sonnet-4-5"].requests, 1);
+        assert!(snap.by_model["claude-sonnet-4-5"].cost_usd > 0.0);
+    }
+
+    #[test]
+    fn record_counts_duplicate_prefixes_and_estimated_cache_ratio() {
+        let engine = engine_for(json!({}), None, None);
+        let system = "Shared system prompt for the whole repository. ".repeat(5);
+        let usage = json!({"input_tokens": 500, "output_tokens": 100});
+
+        let first = engine.preflight(&body(
+            json!([{"role": "user", "content": "first task"}]),
+            json!({"system": system}),
+        ));
+        let first_record = engine.record(
+            &first,
+            RecordOptions {
+                outcome: RecordOutcome::Completed,
+                usage: Some(usage.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(!first_record.duplicate_prefix);
+        assert!(first_record.prefix_tokens > 0.0);
+
+        let second = engine.preflight(&body(
+            json!([{"role": "user", "content": "second task entirely"}]),
+            json!({"system": system}),
+        ));
+        let second_record = engine.record(
+            &second,
+            RecordOptions {
+                outcome: RecordOutcome::Completed,
+                usage: Some(usage),
+                ..Default::default()
+            },
+        );
+        assert!(second_record.duplicate_prefix);
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.duplicate_context.repeated_requests, 1);
+        assert!(snap.duplicate_context.duplicate_tokens > 0.0);
+        assert!(
+            snap.duplicate_context.duplicate_ratio > 0.0
+                && snap.duplicate_context.duplicate_ratio < 1.0
+        );
+        assert!(snap.cache.estimated_hit_ratio > 0.0);
+    }
+
+    #[test]
+    fn record_counts_blocked_and_error_outcomes_without_spending() {
+        let engine = engine_for(
+            json!({"budgets": {"dailyTokens": 1, "monthlyTokens": 1}}),
+            None,
+            None,
+        );
+        let blocked = engine.preflight(&body(
+            json!([{"role": "user", "content": "this will be blocked"}]),
+            json!({}),
+        ));
+        assert_eq!(blocked.action, Action::Block);
+        let blocked_record = engine.record(
+            &blocked,
+            RecordOptions {
+                outcome: RecordOutcome::Blocked,
+                http_status: Some(429),
+                ..Default::default()
+            },
+        );
+        assert_eq!(blocked_record.tokens, 0.0);
+        assert_eq!(blocked_record.cost_usd, 0.0);
+
+        let other = engine_for(json!({}), None, None);
+        let error_decision = other.preflight(&body(
+            json!([{"role": "user", "content": "boom"}]),
+            json!({}),
+        ));
+        let error_record = other.record(
+            &error_decision,
+            RecordOptions {
+                outcome: RecordOutcome::Error,
+                http_status: Some(500),
+                ..Default::default()
+            },
+        );
+        assert_eq!(error_record.tokens, 0.0);
+
+        let snap = other.snapshot();
+        assert_eq!(snap.request_stats.errors, 1);
+        assert_eq!(snap.request_stats.completed, 0);
+    }
+
+    #[test]
+    fn ledger_persists_to_usage_jsonl_and_reloads_into_a_fresh_engine() {
+        let dir = temp_dir("ledger");
+        let first = engine_for(json!({}), None, Some(dir.clone()));
+        let decision = first.preflight(&body(
+            json!([{"role": "user", "content": "persist me"}]),
+            json!({}),
+        ));
+        first.record(
+            &decision,
+            RecordOptions {
+                outcome: RecordOutcome::Completed,
+                usage: Some(json!({"input_tokens": 200, "output_tokens": 100})),
+                ..Default::default()
+            },
+        );
+
+        let ledger = dir.join(".ctxra").join("usage.jsonl");
+        assert!(ledger.exists());
+        let raw = std::fs::read_to_string(&ledger).unwrap();
+        let lines: Vec<&str> = raw.trim().split('\n').collect();
+        assert_eq!(lines.len(), 1);
+        let parsed: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["outcome"], "completed");
+        assert_eq!(parsed["tokens"], 300);
+        assert!(!serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("persist me"));
+
+        let second = engine_for(json!({}), None, Some(dir));
+        let snap = second.snapshot();
+        assert_eq!(snap.request_stats.total, 1);
+        assert_eq!(snap.tokens.total, 300.0);
+    }
+
+    #[test]
+    fn ledger_corrupt_lines_are_skipped() {
+        let dir = temp_dir("corrupt");
+        std::fs::create_dir_all(dir.join(".ctxra")).unwrap();
+        let ledger = dir.join(".ctxra").join("usage.jsonl");
+        std::fs::write(
+            &ledger,
+            [
+                r#"{"ts":"2026-12-30T00:00:00.000Z","tokens":100,"inputTokens":100,"outcome":"completed","costUsd":0.01}"#,
+                "{ torn line",
+                "",
+                r#"{"nope":true}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let engine = engine_for(json!({}), None, Some(dir));
+        let snap = engine.snapshot();
+        assert_eq!(snap.request_stats.total, 1);
+        assert_eq!(snap.tokens.total, 100.0);
+    }
+
+    #[test]
+    fn snapshot_exposes_pricing_provenance_and_budget_action() {
+        let snap = engine_for(json!({}), None, None).snapshot();
+        assert_eq!(snap.service, "ctxra");
+        assert!(snap.pricing.note.to_lowercase().contains("estimate"));
+        assert!(snap.pricing.models.contains(&"default".to_string()));
+        assert_eq!(snap.budget.action, Action::Allow);
+        assert_eq!(snap.cache.hit_ratio, None);
+        assert!(!snap.cache.reported);
+    }
+}
