@@ -30,6 +30,8 @@ export interface NormalizedUsage {
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreationTokens: number;
+  /** The part of `cacheCreationTokens` written with the 1-hour TTL, which costs more. */
+  cacheCreation1hTokens: number;
   /** true when the provider reported explicit prompt-cache fields. */
   cacheReported: boolean;
 }
@@ -48,7 +50,7 @@ function countOf(value: unknown): number {
  */
 export function normalizeUsage(raw: unknown): NormalizedUsage {
   if (!isRecord(raw)) {
-    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheReported: false };
+    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, cacheCreation1hTokens: 0, cacheReported: false };
   }
   const details = isRecord(raw.prompt_tokens_details)
     ? raw.prompt_tokens_details
@@ -68,20 +70,33 @@ export function normalizeUsage(raw: unknown): NormalizedUsage {
   const includesCached = raw.prompt_tokens !== undefined || details !== undefined;
   const inputTokens = includesCached ? Math.max(0, rawInput - cacheRead - countOf(details?.cache_write_tokens)) : rawInput;
 
-  return { inputTokens, outputTokens: output, cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreation, cacheReported };
+  const written1h = isRecord(raw.cache_creation) ? countOf(raw.cache_creation.ephemeral_1h_input_tokens) : 0;
+  return {
+    inputTokens,
+    outputTokens: output,
+    cacheReadTokens: cacheRead,
+    cacheCreationTokens: cacheCreation,
+    cacheCreation1hTokens: Math.min(written1h, cacheCreation),
+    cacheReported,
+  };
 }
+
+/** Anthropic bills 1-hour cache writes at twice the input rate; `cacheWritePerMTok` is the 5-minute rate. */
+const CACHE_WRITE_1H_INPUT_MULTIPLIER = 2;
 
 export function computeCostUsd(
   price: ModelPrice,
-  usage: Pick<NormalizedUsage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreationTokens'>,
+  usage: Pick<NormalizedUsage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreationTokens'> & Partial<NormalizedUsage>,
 ): number {
   const promptTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
+  const written1h = usage.cacheCreation1hTokens ?? 0;
   const rates = price.longContext && promptTokens > price.longContext.overPromptTokens ? price.longContext : price;
   return (
     (usage.inputTokens * rates.inputPerMTok +
       usage.outputTokens * rates.outputPerMTok +
       usage.cacheReadTokens * rates.cacheReadPerMTok +
-      usage.cacheCreationTokens * rates.cacheWritePerMTok) /
+      (usage.cacheCreationTokens - written1h) * rates.cacheWritePerMTok +
+      written1h * rates.inputPerMTok * CACHE_WRITE_1H_INPUT_MULTIPLIER) /
     1_000_000
   );
 }
@@ -405,6 +420,8 @@ export interface UsageRecord {
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreationTokens: number;
+  /** The part of `cacheCreationTokens` written with the 1-hour TTL. */
+  cacheCreation1hTokens: number;
   cacheReported: boolean;
   /** true when the provider did not report (all of) the usage and Ctxra estimated it. */
   usageEstimated: boolean;
@@ -611,6 +628,7 @@ function parseUsageRecord(raw: unknown): UsageRecord | null {
     outputTokens,
     cacheReadTokens,
     cacheCreationTokens,
+    cacheCreation1hTokens: numOrZero(raw.cacheCreation1hTokens),
     cacheReported: raw.cacheReported === true,
     usageEstimated: raw.usageEstimated === true,
     costUsd: numOrZero(raw.costUsd),
@@ -896,6 +914,7 @@ export class FinOpsEngine {
       outputTokens: usage.outputTokens,
       cacheReadTokens: usage.cacheReadTokens,
       cacheCreationTokens: usage.cacheCreationTokens,
+      cacheCreation1hTokens: usage.cacheCreation1hTokens,
       cacheReported: usage.cacheReported,
       usageEstimated,
       costUsd: Number(costUsd.toFixed(10)),

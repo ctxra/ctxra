@@ -459,6 +459,7 @@ test('extractSseUsage: merges message_start and message_delta usage', () => {
     outputTokens: 7,
     cacheReadTokens: 90,
     cacheCreationTokens: 0,
+    cacheCreation1hTokens: 0,
     cacheReported: true,
   });
   assert.equal(extractSseUsage('event: ping\ndata: {"type":"ping"}'), null);

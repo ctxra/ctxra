@@ -83,6 +83,8 @@ pub struct NormalizedUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// The part of `cache_creation_tokens` written with the 1-hour TTL, which costs more.
+    pub cache_creation_1h_tokens: u64,
     /// true when the provider reported explicit prompt-cache fields.
     pub cache_reported: bool,
 }
@@ -94,6 +96,7 @@ impl NormalizedUsage {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             cache_reported: false,
         }
     }
@@ -169,9 +172,17 @@ pub fn normalize_usage(raw: Option<&Value>) -> NormalizedUsage {
         output_tokens: output,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
+        cache_creation_1h_tokens: count_of(
+            obj.get("cache_creation")
+                .and_then(|c| c.get("ephemeral_1h_input_tokens")),
+        )
+        .min(cache_creation),
         cache_reported,
     }
 }
+
+/// Anthropic bills 1-hour cache writes at twice the input rate; `cache_write_per_m_tok` is the 5-minute rate.
+const CACHE_WRITE_1H_INPUT_MULTIPLIER: f64 = 2.0;
 
 pub fn compute_cost_usd(
     price: &ModelPrice,
@@ -180,7 +191,21 @@ pub fn compute_cost_usd(
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
 ) -> f64 {
-    let prompt_tokens = (input_tokens + cache_read_tokens + cache_creation_tokens) as f64;
+    compute_cost_usd_for(
+        price,
+        &NormalizedUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            ..NormalizedUsage::zero()
+        },
+    )
+}
+
+pub fn compute_cost_usd_for(price: &ModelPrice, usage: &NormalizedUsage) -> f64 {
+    let prompt_tokens =
+        (usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens) as f64;
     let (input, output, cache_read, cache_write) = match &price.long_context {
         Some(long) if prompt_tokens > long.over_prompt_tokens => (
             long.input_per_m_tok,
@@ -195,21 +220,13 @@ pub fn compute_cost_usd(
             price.cache_write_per_m_tok,
         ),
     };
-    (input_tokens as f64 * input
-        + output_tokens as f64 * output
-        + cache_read_tokens as f64 * cache_read
-        + cache_creation_tokens as f64 * cache_write)
+    let written_1h = usage.cache_creation_1h_tokens;
+    (usage.input_tokens as f64 * input
+        + usage.output_tokens as f64 * output
+        + usage.cache_read_tokens as f64 * cache_read
+        + (usage.cache_creation_tokens - written_1h) as f64 * cache_write
+        + written_1h as f64 * input * CACHE_WRITE_1H_INPUT_MULTIPLIER)
         / 1_000_000.0
-}
-
-pub fn compute_cost_usd_for(price: &ModelPrice, usage: &NormalizedUsage) -> f64 {
-    compute_cost_usd(
-        price,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_read_tokens,
-        usage.cache_creation_tokens,
-    )
 }
 
 /* -------------------------------------------------------------------------- */
@@ -754,6 +771,9 @@ pub struct UsageRecord {
     pub cache_read_tokens: f64,
     #[serde(serialize_with = "ser_js_f64")]
     pub cache_creation_tokens: f64,
+    /// The part of `cache_creation_tokens` written with the 1-hour TTL.
+    #[serde(rename = "cacheCreation1hTokens", serialize_with = "ser_js_f64")]
+    pub cache_creation_1h_tokens: f64,
     pub cache_reported: bool,
     /// true when the provider did not report (all of) the usage and Ctxra estimated it.
     pub usage_estimated: bool,
@@ -1475,6 +1495,7 @@ impl FinOpsEngine {
             output_tokens: usage.output_tokens as f64,
             cache_read_tokens: usage.cache_read_tokens as f64,
             cache_creation_tokens: usage.cache_creation_tokens as f64,
+            cache_creation_1h_tokens: usage.cache_creation_1h_tokens as f64,
             cache_reported: usage.cache_reported,
             usage_estimated,
             cost_usd: round_to(cost_usd, 10),
@@ -1823,6 +1844,7 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
         output_tokens: num_or_zero(obj.get("outputTokens")),
         cache_read_tokens: num_or_zero(obj.get("cacheReadTokens")),
         cache_creation_tokens: num_or_zero(obj.get("cacheCreationTokens")),
+        cache_creation_1h_tokens: num_or_zero(obj.get("cacheCreation1hTokens")),
         cache_reported: matches!(obj.get("cacheReported"), Some(Value::Bool(true))),
         usage_estimated: matches!(obj.get("usageEstimated"), Some(Value::Bool(true))),
         cost_usd: num_or_zero(obj.get("costUsd")),
@@ -1932,6 +1954,7 @@ mod tests {
                 output_tokens: 200,
                 cache_read_tokens: 8000,
                 cache_creation_tokens: 500,
+                cache_creation_1h_tokens: 0,
                 cache_reported: true,
             }
         );
@@ -2271,6 +2294,20 @@ mod tests {
             ),
             (100, 600, 300)
         );
+    }
+
+    #[test]
+    fn one_hour_cache_writes_cost_twice_the_input_rate() {
+        // Numbers from a real Claude Code session; 1.9141298 is the cost Claude Code itself reported.
+        let usage = normalize_usage(Some(&json!({
+            "input_tokens": 631,
+            "output_tokens": 18602,
+            "cache_read_input_tokens": 4_158_829,
+            "cache_creation_input_tokens": 88_475,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 88_475},
+        })));
+        let price = resolve_price(&default_config(), "claude-opus-5-5").price;
+        assert_eq!(round_to(compute_cost_usd_for(&price, &usage), 7), 1.9141298);
     }
 
     #[test]

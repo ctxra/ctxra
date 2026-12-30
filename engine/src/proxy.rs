@@ -299,11 +299,12 @@ fn uptime_seconds(state: &ProxyState) -> f64 {
 /*                              SSE usage capture                             */
 /* -------------------------------------------------------------------------- */
 
-const USAGE_KEYS: [&str; 8] = [
+const USAGE_KEYS: [&str; 9] = [
     "input_tokens",
     "output_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
+    "cache_creation",
     "prompt_tokens",
     "completion_tokens",
     "prompt_tokens_details",
@@ -1535,6 +1536,7 @@ mod tests {
                 output_tokens: 7,
                 cache_read_tokens: 90,
                 cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
                 cache_reported: true,
             }
         );
