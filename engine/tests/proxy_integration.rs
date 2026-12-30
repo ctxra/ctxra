@@ -9,6 +9,7 @@ use axum::Router;
 use ctxra_engine::config::{default_config, merge_config, CtxraConfig};
 use ctxra_engine::finops::{FinOpsEngine, FinOpsEngineOptions};
 use ctxra_engine::proxy::{start_proxy_server, ProxyLogEvent, ProxyOptions, RunningProxy};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -58,6 +59,27 @@ async fn upstream_handler(State(state): State<UpstreamState>, req: Request<Body>
             .status(200)
             .header("content-type", "application/json")
             .body(Body::from(payload))
+            .unwrap();
+    }
+
+    // A test can script the stream itself: metadata.sse lists the raw chunks, and
+    // metadata.hang keeps the connection open after them.
+    let script = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null)["metadata"].clone();
+    if let Some(chunks) = script["sse"].as_array() {
+        let chunks: Vec<Result<String, std::io::Error>> = chunks
+            .iter()
+            .map(|c| Ok(c.as_str().unwrap().to_string()))
+            .collect();
+        let sent = futures_util::stream::iter(chunks);
+        let body = if script["hang"] == true {
+            Body::from_stream(sent.chain(futures_util::stream::pending()))
+        } else {
+            Body::from_stream(sent)
+        };
+        return Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(body)
             .unwrap();
     }
 
@@ -132,6 +154,12 @@ struct Harness {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tag = format!(
+        "{}-{}",
+        tag,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let dir = std::env::temp_dir().join(format!(
         "ctxra-proxy-{}-{}-{}",
         tag,
@@ -406,6 +434,114 @@ async fn post_messages_streams_sse_through_and_meters_usage_frames() {
     assert_eq!(metrics["tokens"]["output"], 50);
     assert_eq!(metrics["tokens"]["cacheRead"], 900);
     assert_eq!(metrics["cache"]["hitRatio"], 0.9);
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+fn scripted_stream(chunks: Vec<String>, hang: bool) -> Value {
+    let mut body = message_body("stream this please");
+    body["stream"] = json!(true);
+    body["metadata"] = json!({"sse": chunks, "hang": hang});
+    body
+}
+
+fn sse(payload: Value) -> String {
+    format!("data: {}\n\n", payload)
+}
+
+#[tokio::test]
+async fn stream_without_usage_is_charged_from_an_estimate() {
+    let h = start_harness(json!({}), true, None).await;
+    let delta = sse(json!({"choices": [{"delta": {"content": "a".repeat(400)}}]}));
+    let body = scripted_stream(vec![delta, "data: [DONE]\n\n".into()], false);
+    let resp = post(&h.proxy.url, "/v1/chat/completions", &body).await;
+    resp.text().await.unwrap();
+
+    let metrics = metrics_json(&h.proxy.url).await;
+    assert_eq!(metrics["requestStats"]["completed"], 1);
+    assert_eq!(metrics["tokens"]["output"], 100);
+    assert!(metrics["tokens"]["input"].as_f64().unwrap() > 0.0);
+    assert!(metrics["costUsd"].as_f64().unwrap() > 0.0);
+    let ledger = std::fs::read_to_string(h.data_dir.join(".ctxra/usage.jsonl")).unwrap();
+    assert!(ledger.contains("\"usageEstimated\":true"), "{ledger}");
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+async fn metrics_after_disconnect(h: &Harness, chunks: Vec<String>) -> Value {
+    let expected: usize = chunks.iter().map(|c| c.len()).sum();
+    let mut resp = post(&h.proxy.url, "/v1/messages", &scripted_stream(chunks, true)).await;
+    let mut got = 0;
+    while got < expected {
+        got += resp.chunk().await.unwrap().unwrap().len();
+    }
+    drop(resp);
+    for _ in 0..200 {
+        let metrics = metrics_json(&h.proxy.url).await;
+        if metrics["requestStats"]["total"] == 1 {
+            return metrics;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the interrupted request was never recorded");
+}
+
+#[tokio::test]
+async fn stream_cut_by_the_client_is_still_charged() {
+    let h = start_harness(json!({}), true, None).await;
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 100_000, "output_tokens": 1}}});
+    let delta = json!({"type": "content_block_delta", "delta": {"text": "a".repeat(400)}});
+    let metrics = metrics_after_disconnect(&h, vec![sse(start), sse(delta)]).await;
+    assert_eq!(metrics["requestStats"]["errors"], 1);
+    assert_eq!(metrics["tokens"]["input"], 100_000);
+    assert_eq!(metrics["tokens"]["output"], 100);
+    assert_eq!(metrics["costUsd"], 0.3015);
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+#[tokio::test]
+async fn hanging_up_after_the_last_event_is_not_an_interruption() {
+    let h = start_harness(json!({}), true, None).await;
+    let chunks = vec![
+        sse(
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 100, "output_tokens": 1}}}),
+        ),
+        sse(json!({"type": "content_block_delta", "delta": {"text": "a".repeat(400)}})),
+        sse(json!({"type": "message_delta", "usage": {"output_tokens": 50}})),
+        sse(json!({"type": "message_stop"})),
+    ];
+    let metrics = metrics_after_disconnect(&h, chunks).await;
+    assert_eq!(metrics["requestStats"]["completed"], 1);
+    assert_eq!(metrics["tokens"]["output"], 50);
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+#[tokio::test]
+async fn streams_over_4_mb_are_metered_to_the_end() {
+    let h = start_harness(json!({}), true, None).await;
+    let mut chunks = vec![sse(
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 100, "output_tokens": 1}}}),
+    )];
+    for _ in 0..5 {
+        chunks.push(sse(json!({"type": "ping", "pad": "a".repeat(1 << 20)})));
+    }
+    chunks.push(sse(
+        json!({"type": "message_delta", "usage": {"output_tokens": 20_000}}),
+    ));
+    let resp = post(
+        &h.proxy.url,
+        "/v1/messages",
+        &scripted_stream(chunks, false),
+    )
+    .await;
+    resp.text().await.unwrap();
+    assert_eq!(metrics_json(&h.proxy.url).await["tokens"]["output"], 20_000);
 
     h.proxy.close().await;
     h.upstream.handle.abort();

@@ -15,6 +15,23 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const PRICING_NOTE: &str =
     "Default prices are estimates in USD per 1M tokens — override them under \"prices\" in .ctxra/config.json.";
 
+/// Rates for the whole request once its prompt (cached tokens included) is larger
+/// than `over_prompt_tokens`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LongContextPrice {
+    #[serde(serialize_with = "ser_js_f64")]
+    pub over_prompt_tokens: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub input_per_m_tok: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub output_per_m_tok: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cache_read_per_m_tok: f64,
+    #[serde(serialize_with = "ser_js_f64")]
+    pub cache_write_per_m_tok: f64,
+}
+
 /// USD per 1M tokens. Every number here is an estimate the user can override.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +44,8 @@ pub struct ModelPrice {
     pub cache_read_per_m_tok: f64,
     #[serde(serialize_with = "ser_js_f64")]
     pub cache_write_per_m_tok: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContextPrice>,
 }
 
 impl ModelPrice {
@@ -36,7 +55,19 @@ impl ModelPrice {
             output_per_m_tok: output,
             cache_read_per_m_tok: cache_read,
             cache_write_per_m_tok: cache_write,
+            long_context: None,
         }
+    }
+
+    fn long(mut self, over_prompt_tokens: f64, rates: ModelPrice) -> Self {
+        self.long_context = Some(LongContextPrice {
+            over_prompt_tokens,
+            input_per_m_tok: rates.input_per_m_tok,
+            output_per_m_tok: rates.output_per_m_tok,
+            cache_read_per_m_tok: rates.cache_read_per_m_tok,
+            cache_write_per_m_tok: rates.cache_write_per_m_tok,
+        });
+        self
     }
 }
 
@@ -97,54 +128,112 @@ pub struct CtxraConfig {
 }
 
 pub fn default_config() -> CtxraConfig {
-    let mut prices = BTreeMap::new();
-    prices.insert(
-        "claude-opus-4-5".to_string(),
-        ModelPrice::new(5.0, 25.0, 0.5, 6.25),
+    // Published standard rates of 2026-12-30: platform.claude.com and developers.openai.com pricing pages.
+    let prices = BTreeMap::from(
+        [
+            ("claude-fable-5-2", ModelPrice::new(8.0, 40.0, 0.2, 10.0)),
+            ("claude-fable-5-1", ModelPrice::new(10.0, 50.0, 0.25, 12.5)),
+            ("claude-fable-5", ModelPrice::new(10.0, 50.0, 1.0, 12.5)),
+            ("claude-opus-5-6", ModelPrice::new(4.0, 20.0, 0.2, 5.0)),
+            ("claude-opus-5-5", ModelPrice::new(4.0, 20.0, 0.2, 5.0)),
+            ("claude-opus-5", ModelPrice::new(5.0, 25.0, 0.5, 6.25)),
+            ("claude-opus-4-8", ModelPrice::new(5.0, 25.0, 0.5, 6.25)),
+            ("claude-opus-4-7", ModelPrice::new(5.0, 25.0, 0.5, 6.25)),
+            ("claude-opus-4-6", ModelPrice::new(5.0, 25.0, 0.5, 6.25)),
+            ("claude-opus-4-5", ModelPrice::new(5.0, 25.0, 0.5, 6.25)),
+            ("claude-opus-4-1", ModelPrice::new(15.0, 75.0, 1.5, 18.75)),
+            ("claude-opus-4", ModelPrice::new(15.0, 75.0, 1.5, 18.75)),
+            ("claude-sonnet-5-6", ModelPrice::new(2.0, 10.0, 0.1, 2.5)),
+            ("claude-sonnet-5-5", ModelPrice::new(2.0, 10.0, 0.1, 2.5)),
+            ("claude-sonnet-5", ModelPrice::new(2.0, 10.0, 0.2, 2.5)),
+            ("claude-sonnet-4-6", ModelPrice::new(3.0, 15.0, 0.3, 3.75)),
+            ("claude-sonnet-4-5", ModelPrice::new(3.0, 15.0, 0.3, 3.75)),
+            ("claude-sonnet-4", ModelPrice::new(3.0, 15.0, 0.3, 3.75)),
+            (
+                "claude-haiku-5-5",
+                ModelPrice::new(0.1, 0.5, 0.01, 0.125)
+                    .long(100000.0, ModelPrice::new(0.5, 2.5, 0.05, 0.625)),
+            ),
+            ("claude-haiku-4-5", ModelPrice::new(1.0, 5.0, 0.1, 1.25)),
+            (
+                "gpt-6.3-astra",
+                ModelPrice::new(8.0, 40.0, 0.4, 10.0)
+                    .long(272000.0, ModelPrice::new(16.0, 60.0, 0.8, 20.0)),
+            ),
+            (
+                "gpt-6.2-astra",
+                ModelPrice::new(8.0, 40.0, 0.4, 10.0)
+                    .long(272000.0, ModelPrice::new(16.0, 60.0, 0.8, 20.0)),
+            ),
+            (
+                "gpt-6-astra",
+                ModelPrice::new(10.0, 50.0, 1.0, 12.5)
+                    .long(272000.0, ModelPrice::new(20.0, 75.0, 2.0, 25.0)),
+            ),
+            (
+                "gpt-6.2-sol",
+                ModelPrice::new(2.0, 10.0, 0.1, 2.5)
+                    .long(272000.0, ModelPrice::new(4.0, 15.0, 0.2, 5.0)),
+            ),
+            (
+                "gpt-6.1-sol",
+                ModelPrice::new(2.0, 10.0, 0.1, 2.5)
+                    .long(272000.0, ModelPrice::new(4.0, 15.0, 0.2, 5.0)),
+            ),
+            (
+                "gpt-6-sol",
+                ModelPrice::new(2.0, 10.0, 0.2, 2.5)
+                    .long(272000.0, ModelPrice::new(4.0, 15.0, 0.4, 5.0)),
+            ),
+            (
+                "gpt-6.1-terra",
+                ModelPrice::new(1.0, 5.0, 0.05, 1.25)
+                    .long(272000.0, ModelPrice::new(2.0, 7.5, 0.1, 2.5)),
+            ),
+            (
+                "gpt-6-luna",
+                ModelPrice::new(0.1, 0.5, 0.01, 0.125)
+                    .long(272000.0, ModelPrice::new(0.2, 0.75, 0.02, 0.25)),
+            ),
+            (
+                "gpt-5.6-sol",
+                ModelPrice::new(5.0, 30.0, 0.5, 6.25)
+                    .long(272000.0, ModelPrice::new(10.0, 45.0, 1.0, 12.5)),
+            ),
+            (
+                "gpt-5.6-terra",
+                ModelPrice::new(2.0, 12.0, 0.2, 2.5)
+                    .long(272000.0, ModelPrice::new(4.0, 18.0, 0.4, 5.0)),
+            ),
+            (
+                "gpt-5.6-luna",
+                ModelPrice::new(0.2, 1.2, 0.02, 0.25)
+                    .long(272000.0, ModelPrice::new(0.4, 1.8, 0.04, 0.5)),
+            ),
+            (
+                "gpt-5.5",
+                ModelPrice::new(5.0, 30.0, 0.5, 5.0)
+                    .long(272000.0, ModelPrice::new(10.0, 45.0, 1.0, 10.0)),
+            ),
+            (
+                "gpt-5.4",
+                ModelPrice::new(2.5, 15.0, 0.25, 2.5)
+                    .long(272000.0, ModelPrice::new(5.0, 22.5, 0.5, 5.0)),
+            ),
+            ("gpt-5.4-mini", ModelPrice::new(0.75, 4.5, 0.075, 0.75)),
+            ("gpt-5.4-nano", ModelPrice::new(0.2, 1.25, 0.02, 0.2)),
+            ("gpt-5.2", ModelPrice::new(1.75, 14.0, 0.175, 1.75)),
+            ("gpt-5-codex", ModelPrice::new(1.25, 10.0, 0.125, 1.25)),
+            ("gpt-5-mini", ModelPrice::new(0.25, 2.0, 0.025, 0.25)),
+            ("gpt-5", ModelPrice::new(1.25, 10.0, 0.125, 1.25)),
+            ("gpt-4.1", ModelPrice::new(2.0, 8.0, 0.5, 2.0)),
+            ("o3", ModelPrice::new(2.0, 8.0, 0.5, 2.0)),
+            ("gemini-2.5-pro", ModelPrice::new(1.25, 10.0, 0.3125, 1.25)),
+            ("gemini-2.5-flash", ModelPrice::new(0.3, 2.5, 0.075, 0.3)),
+            ("default", ModelPrice::new(3.0, 15.0, 0.3, 3.75)),
+        ]
+        .map(|(model, price)| (model.to_string(), price)),
     );
-    prices.insert(
-        "claude-opus-4-1".to_string(),
-        ModelPrice::new(15.0, 75.0, 1.5, 18.75),
-    );
-    prices.insert(
-        "claude-opus-4".to_string(),
-        ModelPrice::new(15.0, 75.0, 1.5, 18.75),
-    );
-    prices.insert(
-        "claude-sonnet-4-5".to_string(),
-        ModelPrice::new(3.0, 15.0, 0.3, 3.75),
-    );
-    prices.insert(
-        "claude-sonnet-4".to_string(),
-        ModelPrice::new(3.0, 15.0, 0.3, 3.75),
-    );
-    prices.insert(
-        "claude-haiku-4-5".to_string(),
-        ModelPrice::new(1.0, 5.0, 0.1, 1.25),
-    );
-    prices.insert(
-        "gpt-5-codex".to_string(),
-        ModelPrice::new(1.25, 10.0, 0.125, 1.25),
-    );
-    prices.insert(
-        "gpt-5-mini".to_string(),
-        ModelPrice::new(0.25, 2.0, 0.025, 0.25),
-    );
-    prices.insert(
-        "gpt-5".to_string(),
-        ModelPrice::new(1.25, 10.0, 0.125, 1.25),
-    );
-    prices.insert("gpt-4.1".to_string(), ModelPrice::new(2.0, 8.0, 0.5, 2.0));
-    prices.insert("o3".to_string(), ModelPrice::new(2.0, 8.0, 0.5, 2.0));
-    prices.insert(
-        "gemini-2.5-pro".to_string(),
-        ModelPrice::new(1.25, 10.0, 0.3125, 1.25),
-    );
-    prices.insert(
-        "gemini-2.5-flash".to_string(),
-        ModelPrice::new(0.3, 2.5, 0.075, 0.3),
-    );
-    prices.insert("default".to_string(), ModelPrice::new(3.0, 15.0, 0.3, 3.75));
 
     CtxraConfig {
         version: CONFIG_VERSION,
@@ -443,6 +532,42 @@ pub fn merge_config(
                     }
                 }
             }
+            match row.get("longContext") {
+                None => {}
+                Some(Value::Null) => merged.long_context = None, // one flat price for this model
+                Some(value) => {
+                    let name = format!("{source}: prices.{key}.longContext");
+                    let tier = value
+                        .as_object()
+                        .ok_or_else(|| format!("{name} must be an object or null"))?;
+                    let mut long = merged.long_context.clone().unwrap_or(LongContextPrice {
+                        over_prompt_tokens: f64::NAN,
+                        input_per_m_tok: merged.input_per_m_tok,
+                        output_per_m_tok: merged.output_per_m_tok,
+                        cache_read_per_m_tok: merged.cache_read_per_m_tok,
+                        cache_write_per_m_tok: merged.cache_write_per_m_tok,
+                    });
+                    for (field, slot) in [
+                        ("overPromptTokens", &mut long.over_prompt_tokens),
+                        ("inputPerMTok", &mut long.input_per_m_tok),
+                        ("outputPerMTok", &mut long.output_per_m_tok),
+                        ("cacheReadPerMTok", &mut long.cache_read_per_m_tok),
+                        ("cacheWritePerMTok", &mut long.cache_write_per_m_tok),
+                    ] {
+                        if let Some(v) = tier.get(field) {
+                            let opts = NumberOpts {
+                                min: Some(0.0),
+                                ..Default::default()
+                            };
+                            *slot = number_field(v, &format!("{name}.{field}"), opts)?;
+                        }
+                    }
+                    if long.over_prompt_tokens.is_nan() {
+                        return Err(format!("{name}.overPromptTokens must be a finite number"));
+                    }
+                    merged.long_context = Some(long);
+                }
+            }
             out.prices.insert(key.clone(), merged);
         }
     }
@@ -639,6 +764,12 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tag = format!(
+            "{}-{}",
+            tag,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let dir = std::env::temp_dir().join(format!(
             "ctxra-config-{}-{}-{}",
             tag,
@@ -817,6 +948,51 @@ mod tests {
             merged.prices["my-model"].output_per_m_tok,
             base.prices["default"].output_per_m_tok
         );
+    }
+
+    #[test]
+    fn long_context_can_be_overridden_removed_or_added() {
+        let merged = merge_config(
+            &default_config(),
+            &json!({"prices": {
+                "claude-haiku-5-5": {"longContext": {"inputPerMTok": 0.4}},
+                "gpt-5.5": {"longContext": null},
+                "my-model": {"inputPerMTok": 1, "longContext": {"overPromptTokens": 1000, "outputPerMTok": 99}},
+            }}),
+            "test",
+        )
+        .unwrap();
+        let long = |model: &str| resolve_price(&merged, model).price.long_context.clone();
+        let haiku = long("claude-haiku-5-5").unwrap();
+        assert_eq!(haiku.input_per_m_tok, 0.4);
+        assert_eq!(haiku.over_prompt_tokens, 100_000.0);
+        assert!(long("gpt-5.5").is_none());
+        let mine = long("my-model").unwrap();
+        assert_eq!((mine.input_per_m_tok, mine.output_per_m_tok), (1.0, 99.0));
+
+        let error = merge_config(
+            &default_config(),
+            &json!({"prices": {"my-model": {"longContext": {"inputPerMTok": 1}}}}),
+            "test",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("longContext.overPromptTokens"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn current_models_have_their_own_price_row() {
+        let config = default_config();
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "gpt-6.3-astra",
+        ] {
+            assert!(!resolve_price(&config, model).estimated, "{model}");
+        }
     }
 
     #[test]

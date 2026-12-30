@@ -5,8 +5,7 @@
 This directory is a 1:1 port of the TypeScript v0.1 core that still lives in `src/`.
 It keeps every endpoint, header, error shape, config key, ledger field, handoff schema,
 and secret-guard pattern identical, so a cut-over is a drop-in binary swap rather than a
-migration. The TypeScript implementation stays untouched on `main` for side-by-side
-comparison until the Rust engine is promoted.
+migration. Behaviour changes land in both engines, with matching tests, until the Rust engine is promoted.
 
 - **Apache-2.0 core.** Proxy, FinOps engine, handoff format, and secret-masking hook are open.
 - **Local-first.** No cloud, no account, no telemetry — the ledger and handoff store are files.
@@ -109,17 +108,15 @@ cd engine
 cargo test
 ```
 
-93 tests, all passing on `x86_64-unknown-linux-gnu`:
-
-- **79 unit tests** across `config`, `tokens`, `finops`, `handoff`, `handoff_store`,
+- **Unit tests** across `config`, `tokens`, `finops`, `handoff`, `handoff_store`,
   `secret_guard`, `proxy` (SSE extraction, Prometheus), `util`, and `cli` (in-process
   command runs: init, metrics offline/json/prometheus, handoff create/list/show/validate,
   secret masking, over-budget handling, error paths).
-- **14 integration tests** (`tests/proxy_integration.rs`) that start a fake upstream HTTP
+- **Integration tests** (`tests/proxy_integration.rs`) that start a fake upstream HTTP
   server and the real `axum` proxy on loopback: health/root, JSON and SSE metering,
   OpenAI chat + Responses usage shapes, budget 429 with no upstream hit, loop-guard warn →
   block with `retry-after: 10`, ledger persistence and reload, passthrough, bad JSON 400,
-  upstream failure 502, Prometheus output, and port-conflict (`EADDRINUSE`).
+  upstream failure 502, streams without usage, cut by the client or over 4 MB, Prometheus output, and port-conflict (`EADDRINUSE`).
 
 The secret-guard tests assemble every fixture credential at runtime from parts
 (`["sk", "proj", …].join("-")`), so no literal secret ever lands in the repository.
