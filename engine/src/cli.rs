@@ -261,6 +261,8 @@ struct AuditCmd {
     #[arg(long)]
     json: bool,
     #[arg(long)]
+    share: bool,
+    #[arg(long)]
     apply_caps: bool,
     #[arg(long)]
     config: Option<String>,
@@ -723,6 +725,34 @@ fn format_audit(config: &CtxraConfig, claude: &ClaudeInstall, logs: &LogAudit) -
     lines.join("\n")
 }
 
+/// Four anonymous lines to paste on X, Hacker News or Slack. Only totals go in: no path, session
+/// id, project name or prompt can reach this string.
+fn format_audit_share(logs: &LogAudit) -> String {
+    if logs.responses == 0 {
+        return format!(
+            "No Claude Code sessions from the last {AUDIT_DAYS} days on this computer, so there is nothing to share yet.\n"
+        );
+    }
+    let count = |n: usize| group_thousands(n as i64);
+    let share = if logs.cost_usd > 0.0 {
+        logs.idle_extra_usd / logs.cost_usd
+    } else {
+        0.0
+    };
+    format!(
+        "Claude Code, last {AUDIT_DAYS} days · {} sessions · {} at API list prices · {} prompt-cache hit rate\n\
+         Cache rebuilt after 60+ idle minutes: {} times · {} extra · {} of the cost\n\
+         Measured with ctxra audit. Totals only; logs stay on this computer.\n\
+         github.com/ctxra/ctxra\n",
+        count(logs.sessions),
+        fmt_usd(logs.cost_usd),
+        fmt_pct(logs.cache_hit_ratio),
+        count(logs.idle_rewrites),
+        fmt_usd(logs.idle_extra_usd),
+        fmt_pct(share)
+    )
+}
+
 fn cmd_audit(args: &[String], io: &CliIo) -> i32 {
     let usage = format!(
         "Usage: ctxra audit [options]
@@ -732,6 +762,7 @@ Calls no API and prints totals only: no prompts, paths, or session ids.
 
 Options:
   --json              Print the totals as JSON
+  --share             Print four anonymous lines to paste on X, Hacker News or Slack
   --apply-caps        Raise the caps that these days were above to the suggested ones
   --config <path>     Config file with your prices and caps (default .ctxra/config.json)
   -h, --help          Show this help\n"
@@ -743,12 +774,22 @@ Options:
         io.out(&usage);
         return 0;
     }
+    for (name, on) in [("json", cmd.json), ("apply-caps", cmd.apply_caps)] {
+        if cmd.share && on {
+            io.err(&format!("--share cannot be used with --{name}\n"));
+            return 1;
+        }
+    }
     let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), None) else {
         return 1;
     };
     let (claude, logs) = run_audit(&loaded.config, io);
     if cmd.apply_caps {
         return apply_caps(&loaded, &logs, io);
+    }
+    if cmd.share {
+        io.out(&format_audit_share(&logs));
+        return 0;
     }
     if !cmd.json {
         io.out(&format_audit(&loaded.config, &claude, &logs));
@@ -2545,6 +2586,73 @@ Next: ctxra connect claude
         assert_eq!(usd("costUsd"), "2.9662");
         assert_eq!(usd("cacheHitRatio"), "0.2008");
         assert_eq!(usd("idleExtraUsd"), "2.0400");
+    }
+
+    #[tokio::test]
+    async fn audit_share_prints_four_anonymous_lines() {
+        let dir = temp_dir("audit-share");
+        let env = [("CLAUDE_CONFIG_DIR", CLAUDE_HOME)];
+        let (code, out, _) = cli_with_env(&dir, &env, &["audit", "--share"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "Claude Code, last 30 days · 3 sessions · $2.97 at API list prices · 20.1% prompt-cache hit rate\n\
+             Cache rebuilt after 60+ idle minutes: 3 times · $2.04 extra · 68.8% of the cost\n\
+             Measured with ctxra audit. Totals only; logs stay on this computer.\n\
+             github.com/ctxra/ctxra\n"
+        );
+        let mut lines = out.lines();
+        assert_eq!(out.lines().count(), 4);
+        // Only the link line has a path separator; no log, folder or session id leaves this output.
+        for line in [
+            lines.next().unwrap(),
+            lines.next().unwrap(),
+            lines.next().unwrap(),
+        ] {
+            assert!(!line.contains('/'), "{line}");
+        }
+        assert_eq!(lines.next(), Some("github.com/ctxra/ctxra"));
+        for private in [
+            "secret plan",
+            "private",
+            "\"s1\"",
+            "work-a",
+            ".jsonl",
+            ".claude",
+            CLAUDE_HOME,
+            dir.to_str().unwrap(),
+        ] {
+            assert!(!out.contains(private), "{out}");
+        }
+        let (_, help, _) = cli(&dir, &["audit", "--help"]).await;
+        assert!(help.contains("--share"), "{help}");
+    }
+
+    #[tokio::test]
+    async fn audit_share_says_there_is_nothing_to_share_without_logs() {
+        let (code, out, _) = cli(&temp_dir("audit-share-empty"), &["audit", "--share"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "No Claude Code sessions from the last 30 days on this computer, so there is nothing to share yet.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_share_refuses_json_and_apply_caps() {
+        let env = [("CLAUDE_CONFIG_DIR", CLAUDE_HOME)];
+        for other in ["json", "apply-caps"] {
+            let dir = temp_dir("audit-share-conflict");
+            let flag = format!("--{other}");
+            let (code, out, err) =
+                cli_with_env(&dir, &env, &["audit", "--share", flag.as_str()]).await;
+            assert_eq!(code, 1, "{other}");
+            assert_eq!(out, "", "{other}");
+            assert!(
+                err.contains(&format!("--share cannot be used with --{other}")),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
