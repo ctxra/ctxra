@@ -23,11 +23,13 @@ export function localProxyUrl(host: string, port: number): string | null {
 
 /**
  * Without this check Claude Code waits for minutes without a word when the proxy is off. Plain shell, so
- * that it still explains itself after Ctxra was uninstalled.
+ * that it still explains itself after Ctxra was uninstalled. One failed check proves nothing: with real use it
+ * failed twice within a second while the proxy was on. So it blocks only after five in about two seconds.
  */
 function checkCommand(url: string): string {
-  const reason = `The Ctxra proxy is not running at ${url}. Start it in another terminal: ctxra proxy. To work without it: ${UNDO}, then restart Claude Code.`;
-  return `command -v curl >/dev/null || exit 0; curl -q -sf --noproxy '*' -m 2 -o /dev/null ${url}/health || echo '${JSON.stringify({ decision: 'block', reason })}'`;
+  const reason = `The Ctxra proxy does not answer at ${url} (curl exit CODE). Start it in another terminal: ctxra proxy. To work without it: ${UNDO}, then restart Claude Code.`;
+  const block = JSON.stringify({ decision: 'block', reason }).replace('CODE', `'"$code"'`);
+  return `command -v curl >/dev/null || exit 0; for wait in 0.5 0.5 0.5 0.5 0; do curl -q -sf --noproxy '*' -m 1 -o /dev/null ${url}/health && exit 0; code=$?; sleep $wait; done; echo '${block}'`;
 }
 
 function readSettings(file: string): Settings | null {
@@ -106,8 +108,10 @@ export function connectClaude(configDir: string, url: string, env: NodeJS.Proces
   const settings = existing ?? {};
   const current = connectedUrl(settings);
   const settingsEnv = (settings.env ?? {}) as Settings;
-  if (current === url && settingsEnv.ANTHROPIC_BASE_URL === url) return { file, changed: false, backup: null };
-  if (current !== null) throw new ConnectError(`Claude Code is connected in a different way. Run this first: ${UNDO}`);
+  const command = checkCommand(url);
+  const upToDate = hookGroups(settings).flatMap(groupHooks).some((hook) => isRecord(hook) && hook.command === command);
+  if (upToDate && settingsEnv.ANTHROPIC_BASE_URL === url) return { file, changed: false, backup: null };
+  if (current !== null) throw new ConnectError(`Claude Code is connected to another address or by another version. Run this first: ${UNDO}`);
 
   const address = settingsEnv.ANTHROPIC_BASE_URL ?? env.ANTHROPIC_BASE_URL;
   if (address && address !== url) {
@@ -123,7 +127,7 @@ export function connectClaude(configDir: string, url: string, env: NodeJS.Proces
   const backup = existing === null ? null : `${file}.ctxra-backup-${stamp}`;
   fs.mkdirSync(configDir, { recursive: true });
   if (backup !== null) fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
-  const check = { hooks: [{ type: 'command', command: checkCommand(url), timeout: 5 }] };
+  const check = { hooks: [{ type: 'command', command, timeout: 10 }] };
   replaceFile(
     file,
     toText({

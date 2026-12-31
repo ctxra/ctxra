@@ -30,11 +30,14 @@ pub fn local_proxy_url(host: &str, port: u16) -> Option<String> {
 }
 
 /// Without this check Claude Code waits for minutes without a word when the proxy is off. Plain
-/// shell, so that it still explains itself after Ctxra was uninstalled.
+/// shell, so that it still explains itself after Ctxra was uninstalled. One failed check proves
+/// nothing: with real use it failed twice within a second while the proxy was on. So it blocks only
+/// after five in about two seconds.
 fn check_command(url: &str) -> String {
-    let reason = format!("The Ctxra proxy is not running at {url}. Start it in another terminal: ctxra proxy. To work without it: {UNDO}, then restart Claude Code.");
-    let block = json!({ "decision": "block", "reason": reason });
-    format!("command -v curl >/dev/null || exit 0; curl -q -sf --noproxy '*' -m 2 -o /dev/null {url}/health || echo '{block}'")
+    let reason = format!("The Ctxra proxy does not answer at {url} (curl exit CODE). Start it in another terminal: ctxra proxy. To work without it: {UNDO}, then restart Claude Code.");
+    let block = json!({ "decision": "block", "reason": reason }).to_string();
+    let block = block.replacen("CODE", "'\"$code\"'", 1);
+    format!("command -v curl >/dev/null || exit 0; for wait in 0.5 0.5 0.5 0.5 0; do curl -q -sf --noproxy '*' -m 1 -o /dev/null {url}/health && exit 0; code=$?; sleep $wait; done; echo '{block}'")
 }
 
 fn read_settings(file: &Path) -> Result<Option<Settings>, String> {
@@ -165,9 +168,13 @@ pub fn connect_claude(
     let existing = read_settings(&file)?;
     let mut settings = existing.clone().unwrap_or_default();
     let mut settings_env = object(&settings, "env");
-    if let Some(current) = connected_url(&settings) {
+    let command = check_command(url);
+    if connected_url(&settings).is_some() {
+        let groups = hook_groups(&settings);
+        let mut hooks = groups.iter().flat_map(group_hooks);
+        let up_to_date = hooks.any(|hook| hook["command"] == command.as_str());
         let address = settings_env.get(BASE_URL).and_then(Value::as_str);
-        if current == url && address == Some(url) {
+        if up_to_date && address == Some(url) {
             return Ok(Connected {
                 file,
                 changed: false,
@@ -175,7 +182,7 @@ pub fn connect_claude(
             });
         }
         return Err(format!(
-            "Claude Code is connected in a different way. Run this first: {UNDO}"
+            "Claude Code is connected to another address or by another version. Run this first: {UNDO}"
         ));
     }
 
@@ -209,9 +216,7 @@ pub fn connect_claude(
     }
     settings_env.insert(BASE_URL.to_string(), json!(url));
     let mut groups = hook_groups(&settings);
-    groups.push(
-        json!({ "hooks": [{ "type": "command", "command": check_command(url), "timeout": 5 }] }),
-    );
+    groups.push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }));
     let mut hooks = object(&settings, "hooks");
     hooks.insert(HOOK.to_string(), Value::Array(groups));
     settings.insert("env".to_string(), Value::Object(settings_env));
