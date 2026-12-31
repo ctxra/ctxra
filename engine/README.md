@@ -16,7 +16,7 @@ migration. Behaviour changes land in both engines, with matching tests, until th
 ```bash
 cd engine
 cargo build --release
-./target/release/ctxra --version   # 0.1.1
+./target/release/ctxra --version   # 0.1.2
 ```
 
 Requires a stable Rust toolchain (edition 2021) and a C compiler/linker for `ring`'s
@@ -79,7 +79,7 @@ Config precedence is unchanged: defaults < `.ctxra/config.json` < `CTXRA_*` env 
 
 Response headers: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens`,
 `x-ctxra-request-hash`, `x-ctxra-cost-usd`, `x-ctxra-cache-hit-ratio`,
-`x-ctxra-budget-action`; blocks add `retry-after` (`10` for loop blocks, `60` for caps) and
+`x-ctxra-budget-action`; blocks add `retry-after` (`10` for loop blocks, `60` for caps), `x-should-retry: false` and
 return `429` with `error.type = "ctxra_blocked"` without ever calling upstream.
 A request that continues a session after its prompt cache expired gets `x-ctxra-cache-ttl-warn`; with
 `idleGuard.pauseOnExpired` it is stopped once with `403`, `error.type = "ctxra_paused"` and `x-should-retry: false`.
