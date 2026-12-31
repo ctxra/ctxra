@@ -382,7 +382,7 @@ function unknownSettings(file: Record<string, unknown>): string[] {
   const visit = (value: Record<string, unknown>, known: Record<string, unknown>, prefix: string): void => {
     for (const [key, child] of Object.entries(value)) {
       const name = prefix + key;
-      const inner = prefix === 'prices.' ? priceRow : known[key];
+      const inner = prefix === 'prices.' ? priceRow : Object.hasOwn(known, key) ? known[key] : undefined;
       if (inner === undefined) unknown.push(name);
       else if (isRecord(child) && isRecord(inner)) visit(child, inner, `${name}.`);
     }

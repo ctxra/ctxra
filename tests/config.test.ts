@@ -84,9 +84,10 @@ test('loadConfig: lists names it does not know', () => {
     load({
       budgets: { dailyUSD: 1, dailyUsd: 1 },
       loopguard: { enabled: false },
+      constructor: 1,
       prices: { 'my-model': { input: 1, longContext: { over: 1, overPromptTokens: 5 } } },
     }),
-    ['budgets.dailyUSD', 'loopguard', 'prices.my-model.input', 'prices.my-model.longContext.over'],
+    ['budgets.dailyUSD', 'loopguard', 'constructor', 'prices.my-model.input', 'prices.my-model.longContext.over'],
   );
 });
 
