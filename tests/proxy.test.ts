@@ -145,7 +145,7 @@ test('GET /health: reports status, upstream, budget, and pricing note', async ()
 
   assert.equal(body.status, 'ok');
   assert.equal(body.service, 'ctxra');
-  assert.equal(body.version, '0.1.1');
+  assert.equal(body.version, '0.1.2');
   assert.ok(body.uptimeSeconds >= 0);
   assert.equal(body.upstream, upstream.url);
   assert.equal(body.budget.action, 'allow');
@@ -340,6 +340,7 @@ test('budget cap: blocks before reaching upstream with 429 and records the block
   assert.equal(response.headers.get('x-ctxra-action'), 'block');
   assert.match(response.headers.get('x-ctxra-reasons') ?? '', /daily_tokens_cap/);
   const body = (await response.json()) as Record<string, any>;
+  assert.equal(response.headers.get('x-should-retry'), 'false');
   assert.equal(body.error.type, 'ctxra_blocked');
   assert.ok(Array.isArray(body.error.reasons));
   assert.equal(upstream.hits.length, 0);
@@ -369,6 +370,7 @@ test('loop guard: the same request blocks at the cap without hitting upstream', 
   assert.equal(third.status, 429);
   assert.match(third.headers.get('x-ctxra-reasons') ?? '', /loop_request_repeat/);
   assert.equal(third.headers.get('retry-after'), '10');
+  assert.equal(third.headers.get('x-should-retry'), 'false');
 
   assert.equal(upstream.hits.length, 2);
 });

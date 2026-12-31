@@ -261,7 +261,7 @@ async fn health_reports_status_upstream_budget_and_pricing_note() {
 
     assert_eq!(body["status"], "ok");
     assert_eq!(body["service"], "ctxra");
-    assert_eq!(body["version"], "0.1.1");
+    assert_eq!(body["version"], "0.1.2");
     assert!(body["uptimeSeconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(body["upstream"], h.upstream.url);
     assert_eq!(body["budget"]["action"], "allow");
@@ -667,6 +667,7 @@ async fn budget_cap_blocks_before_upstream_with_429_and_records_the_block() {
         .unwrap()
         .contains("daily_tokens_cap"));
     assert_eq!(resp.headers().get("retry-after").unwrap(), "60");
+    assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "ctxra_blocked");
     assert!(body["error"]["reasons"].is_array());
@@ -718,6 +719,7 @@ async fn loop_guard_blocks_the_same_request_at_the_cap_without_hitting_upstream(
         .unwrap()
         .contains("loop_request_repeat"));
     assert_eq!(third.headers().get("retry-after").unwrap(), "10");
+    assert_eq!(third.headers().get("x-should-retry").unwrap(), "false");
     assert_eq!(h.upstream.hits.lock().unwrap().len(), 2);
 
     h.proxy.close().await;

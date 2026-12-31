@@ -2,6 +2,12 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
+## v0.1.2 (2026-12-31)
+
+### Fixed
+
+- When a cap or the loop guard stopped a request, Claude Code hung without a word: it took the answer for a short rate limit and kept retrying. It now shows the reason at once.
+
 ## v0.1.1 (2026-12-31)
 
 ### Fixed
