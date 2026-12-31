@@ -27,7 +27,13 @@ Where the money went in the same 175 sessions ($1,249 at API list prices):
 
 One developer's sessions on one computer, 2026-12-30, costs at API list prices. Conditions, limits and commands to repeat it: [`BENCHMARKS.md`](BENCHMARKS.md).
 
-Measure your own sessions, from a clone. It calls no API and prints totals only:
+Measure your own sessions. Install Ctxra first (see [Install](#install)), then one command reads the Claude Code logs on your computer, calls no API and prints totals only:
+
+```bash
+ctxra audit
+```
+
+Or measure from a clone of this repository instead:
 
 ```bash
 npm install && npm run build && node benchmarks/claude-code-logs.mjs ~/.claude/projects
