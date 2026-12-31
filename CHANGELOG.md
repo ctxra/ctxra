@@ -2,12 +2,14 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
-## Unreleased
+## v0.1.3 (2026-12-31)
 
 ### Fixed
 
 - After the loop guard stopped a request, Claude Code stayed blocked in that conversation, whatever you typed next. What you type now starts the count over.
 - The message of a stopped request says to restart the proxy after changing `.ctxra/config.json`, and no longer tells you to wait when the loop guard was the reason.
+- The secret guard took names such as `sk-circle-fade-dot-animation` for an API key, and in `block` mode stopped the conversation. Text without a digit or capital is no longer a key.
+- Rust engine: a request that you cancel before the provider answers is now in the ledger, as an error without cost.
 
 ### Added
 
