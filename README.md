@@ -57,7 +57,8 @@ claude                                                # work as usual, then: ctx
 ```
 
 - **No cloud, no account, no telemetry.** Everything is a local file, and the proxy never stores prompts. A handoff packet does hold text you hand over, with secrets masked, in `.ctxra/handoffs.jsonl`.
-- **Works with agents that let you set the API address.** Tested with Claude Code 2.1.358. It speaks Anthropic Messages, OpenAI Chat Completions and OpenAI Responses.
+- **Works with agents that let you set the API address.** It speaks Anthropic Messages, OpenAI Chat Completions and OpenAI Responses. So far only Claude Code (2.1.358) has been tested; Codex and Cursor have not.
+- **Remote Control is off while connected.** Claude Code disables it whenever another API address is set. `ctxra disconnect claude` brings it back.
 - **Apache-2.0 core.** Team features are a separate paid layer (see [Open-Core boundary](#open-core-boundary)).
 
 ---
@@ -123,7 +124,7 @@ x-should-retry: false
 
 ```
 ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
-│ Claude Code │   │    Codex    │   │ Your agent  │
+│ Claude Code │   │ API scripts │   │ Your agent  │
 └──────┬──────┘   └──────┬──────┘   └──────┬──────┘
        └───────────┬─────┴───────────┬─────┘
                    ▼                 ▼
