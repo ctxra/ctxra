@@ -45,7 +45,7 @@ ctxra connect claude
 # Other Anthropic SDK clients
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 
-# OpenAI / Codex CLI / OpenAI SDK
+# OpenAI SDK and other OpenAI clients (Codex CLI and Cursor are not tested yet)
 ctxra proxy --upstream https://api.openai.com --port 8788
 export OPENAI_BASE_URL=http://127.0.0.1:8788/v1
 ```
@@ -63,7 +63,7 @@ Auth headers pass through untouched — Ctxra never stores your key.
 
 Good to know:
 
-- Claude Code turns Remote Control off while it uses another address.
+- Claude Code turns Remote Control off while it uses another address. `ctxra disconnect claude` brings it back.
 - If the proxy stops in the middle of an answer, that answer hangs; the next prompt shows the message.
 - `ANTHROPIC_BASE_URL` in a project's own `.claude/settings.json` wins over the user settings.
 
