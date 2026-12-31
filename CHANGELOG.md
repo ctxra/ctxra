@@ -2,7 +2,13 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
-## v0.1.0 (not released yet)
+## Unreleased
+
+### Fixed
+
+- The hook of `ctxra connect claude` could stop a prompt while the proxy was running, because one failed check was enough. It now checks five times in about two seconds, and the message shows the error code. After updating, run `ctxra disconnect claude` and `ctxra connect claude` once.
+
+## v0.1.0 (2026-12-30)
 
 The first release: a local proxy for coding agents that records what each session costs, stops runaway loops, and helps you hand work to a new session. The Rust engine (`engine/`) and the TypeScript engine (`src/`) behave the same, apart from the small differences listed in [#5](https://github.com/ctxra/ctxra/pull/5).
 

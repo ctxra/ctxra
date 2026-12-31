@@ -2726,7 +2726,53 @@ Next: ctxra connect claude
         let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(answer["decision"], "block");
         let reason = answer["reason"].as_str().unwrap();
+        assert!(reason.contains("(curl exit 7). "), "{reason}");
         assert!(reason.contains("ctxra proxy. ") && reason.contains("ctxra disconnect claude"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_hook_lets_the_prompt_through_when_the_proxy_answers_a_moment_later() {
+        use std::io::{Read, Write};
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let (dir, file) = claude_home(Some("{}"));
+        let port = address.port().to_string();
+        cli_with_env(&dir, &[("CTXRA_PORT", &port)], &["connect", "claude"]).await;
+        let settings: Value = serde_json::from_str(&read(&file)).unwrap();
+        let hook = &settings["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+        let command = std::process::Command::new("sh")
+            .args(["-c", hook["command"].as_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let server = std::net::TcpListener::bind(address).unwrap();
+            let (mut client, _) = server.accept().unwrap();
+            let _ = client.read(&mut [0; 1024]);
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+        });
+        let output = command.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
+    #[tokio::test]
+    async fn connect_asks_to_disconnect_first_when_an_older_version_made_the_hook() {
+        let original = r#"{"model": "opus"}"#;
+        let (dir, file) = claude_home(Some(original));
+        cli(&dir, &["connect", "claude"]).await;
+        let old = read(&file).replace("-m 1 ", "-m 2 ");
+        std::fs::write(&file, &old).unwrap();
+        let (code, _, err) = cli(&dir, &["connect", "claude"]).await;
+        assert_eq!(code, 1);
+        let advice = "by another version. Run this first: ctxra disconnect claude";
+        assert!(err.contains(advice), "{err}");
+        assert_eq!(read(&file), old);
+        cli(&dir, &["disconnect", "claude"]).await;
+        assert_eq!(read(&file), original);
     }
 
     #[tokio::test]

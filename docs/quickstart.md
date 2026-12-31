@@ -55,7 +55,7 @@ Auth headers pass through untouched — Ctxra never stores your key.
 `ctxra connect claude` changes one file, the Claude Code user settings (`~/.claude/settings.json`, or the one in `CLAUDE_CONFIG_DIR`):
 
 - It copies the file to `settings.json.ctxra-backup-<time>` first.
-- It adds `env.ANTHROPIC_BASE_URL` and one `UserPromptSubmit` hook. When the proxy is off, the hook stops your prompt and tells you what to do. Without it Claude Code would hang.
+- It adds `env.ANTHROPIC_BASE_URL` and one `UserPromptSubmit` hook. When the proxy does not answer for about two seconds, the hook stops your prompt and tells you what to do. Without it Claude Code would hang.
 - It changes nothing when the file is not valid JSON, when another address or provider is set, or when hooks are turned off.
 - It warns you when your last 30 days were above the caps, because the proxy stops requests above a cap.
 

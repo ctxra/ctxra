@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { runCli, type CliIO } from '../src/cli.js';
 import { findClaudeLog } from '../src/core/claude-log.js';
@@ -515,7 +518,38 @@ test('connect: the hook stops the prompt while the proxy is off', async () => {
   const { stdout } = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
   const { decision, reason } = JSON.parse(stdout);
   assert.equal(decision, 'block');
-  assert.match(reason, /ctxra proxy\. .*ctxra disconnect claude/);
+  assert.match(reason, /\(curl exit 7\)\. .*ctxra proxy\. .*ctxra disconnect claude/);
+});
+
+test('connect: the hook lets the prompt through when the proxy answers a moment later', async () => {
+  const server = http.createServer((_, res) => res.end('{}'));
+  const listen = (port: number): Promise<number> =>
+    new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
+  const port = await listen(0);
+  await new Promise((resolve) => server.close(resolve));
+  const { dir, file } = claudeHome('{}');
+  await cliWithEnv(dir, { CTXRA_PORT: String(port) }, 'connect', 'claude');
+  const { command } = JSON.parse(fs.readFileSync(file, 'utf8')).hooks.UserPromptSubmit[0].hooks[0];
+  const hook = spawn('sh', ['-c', command], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  hook.stdout.on('data', (chunk) => (out += chunk));
+  setTimeout(() => void listen(port), 600);
+  const [code] = await once(hook, 'close');
+  server.close();
+  assert.deepEqual([code, out], [0, '']);
+});
+
+test('connect: asks to disconnect first when an older version made the hook', async () => {
+  const { dir, file } = claudeHome('{"model": "opus"}');
+  await cli(dir, 'connect', 'claude');
+  const old = fs.readFileSync(file, 'utf8').replace('-m 1 ', '-m 2 ');
+  fs.writeFileSync(file, old);
+  const { code, err } = await cli(dir, 'connect', 'claude');
+  assert.equal(code, 1);
+  assert.match(err, /by another version\. Run this first: ctxra disconnect claude/);
+  assert.equal(fs.readFileSync(file, 'utf8'), old);
+  await cli(dir, 'disconnect', 'claude');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"model": "opus"}');
 });
 
 test('connect: warns first when the last 30 days were above the caps', async () => {
