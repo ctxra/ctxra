@@ -2078,7 +2078,7 @@ mod tests {
         let dir = temp_dir("help");
         let (code, out, _) = cli(&dir, &["--version"]).await;
         assert_eq!(code, 0);
-        assert_eq!(out.trim(), "0.1.3");
+        assert_eq!(out.trim(), "0.1.4");
 
         let (code, out, _) = cli(&dir, &[]).await;
         assert_eq!(code, 0);
