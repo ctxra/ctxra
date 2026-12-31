@@ -664,6 +664,8 @@ async function handleMetered(
       'x-ctxra-reasons': decision.reasons.map((reason) => reason.code).join(','),
       'x-ctxra-request-hash': shortHash(decision.features.requestHash),
       'retry-after': isLoop ? '10' : '60',
+      // Without this Claude Code waits and retries for minutes, and never shows the message.
+      'x-should-retry': 'false',
     });
     return;
   }

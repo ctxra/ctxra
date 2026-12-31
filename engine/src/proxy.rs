@@ -1084,6 +1084,8 @@ async fn handle_metered(
                 short_hash(&decision.features.request_hash, 12),
             ),
             ("retry-after", if is_loop { "10" } else { "60" }.to_string()),
+            // Without this Claude Code waits and retries for minutes, and never shows the message.
+            ("x-should-retry", "false".to_string()),
         ];
         return json_response(status, &body, &headers, false);
     }
