@@ -1059,8 +1059,13 @@ async fn handle_metered(
         }
 
         let is_loop = blocked_by.iter().any(|code| code.starts_with("loop_"));
+        let advice = if is_loop {
+            "Tell the agent to try something else, or change loopGuard in .ctxra/config.json and restart the proxy."
+        } else {
+            "Raise the cap in .ctxra/config.json and restart the proxy, or wait for the cap to reset."
+        };
         let message = format!(
-            "Ctxra blocked this request: {}. Adjust budgets or loopGuard in .ctxra/config.json, or wait for the cap to reset.",
+            "Ctxra blocked this request: {}. {advice}",
             blocking
                 .iter()
                 .map(|reason| reason.message.clone())

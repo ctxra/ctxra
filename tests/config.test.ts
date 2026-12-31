@@ -73,6 +73,23 @@ test('loadConfig: CLI overrides win over env and file', () => {
   assert.equal(loaded.config.proxy.port, 0);
 });
 
+test('loadConfig: lists names it does not know', () => {
+  const load = (config: unknown): string[] => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(config));
+    return loadConfig({ cwd: dir, configPath: 'config.json', env: {} }).unknownSettings;
+  };
+  assert.deepEqual(load(defaultConfig()), [], 'what `ctxra init` writes is known');
+  assert.deepEqual(
+    load({
+      budgets: { dailyUSD: 1, dailyUsd: 1 },
+      loopguard: { enabled: false },
+      prices: { 'my-model': { input: 1, longContext: { over: 1, overPromptTokens: 5 } } },
+    }),
+    ['budgets.dailyUSD', 'loopguard', 'prices.my-model.input', 'prices.my-model.longContext.over'],
+  );
+});
+
 test('loadConfig: invalid values are rejected with the field name', () => {
   const dir = tempDir();
   fs.mkdirSync(path.join(dir, '.ctxra'), { recursive: true });

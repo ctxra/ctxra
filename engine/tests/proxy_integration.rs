@@ -671,6 +671,11 @@ async fn budget_cap_blocks_before_upstream_with_429_and_records_the_block() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "ctxra_blocked");
     assert!(body["error"]["reasons"].is_array());
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("restart the proxy, or wait for the cap to reset"),
+        "{message}"
+    );
     assert_eq!(h.upstream.hits.lock().unwrap().len(), 0);
 
     let metrics = metrics_json(&h.proxy.url).await;
@@ -720,6 +725,11 @@ async fn loop_guard_blocks_the_same_request_at_the_cap_without_hitting_upstream(
         .contains("loop_request_repeat"));
     assert_eq!(third.headers().get("retry-after").unwrap(), "10");
     assert_eq!(third.headers().get("x-should-retry").unwrap(), "false");
+    let text = third.text().await.unwrap();
+    assert!(
+        text.contains("Tell the agent to try something else"),
+        "{text}"
+    );
     assert_eq!(h.upstream.hits.lock().unwrap().len(), 2);
 
     h.proxy.close().await;

@@ -237,6 +237,16 @@ test('loop guard: the same call with the same result several times in a row is b
   assert.deepEqual(runSteps(steps), ['allow', 'allow', 'warn', 'warn', 'block']);
 });
 
+test('loop guard: words typed next to a tool result start over', () => {
+  const actionsAfter = (text: string): string[] => {
+    const steps = Array.from({ length: 9 }, (_, i) => toolStep(i, { file: 'a.ts' }, SAME_RESULT));
+    (steps[4]![1]!.content as unknown[]).push({ type: 'text', text });
+    return runSteps(steps).slice(4);
+  };
+  assert.deepEqual(actionsAfter('try another way'), ['warn', 'warn', 'warn', 'warn', 'block']);
+  assert.deepEqual(new Set(actionsAfter('<system-reminder>\nnote\n</system-reminder>')), new Set(['block']));
+});
+
 test('loop guard: repeating a call between other work only warns', () => {
   const steps = Array.from({ length: 12 }, (_, i) =>
     i % 2 === 0 ? toolStep(i, { file: `f${i}.ts` }, SAME_RESULT) : toolStep(i, { run: 'npm test' }, '3 failed, 82 passed'),
