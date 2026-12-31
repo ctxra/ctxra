@@ -205,14 +205,14 @@ A fixed schema instead of a wall of chat history:
 ```
 ctxra init                                   create .ctxra/config.json and sum up your last 30 days
 ctxra connect claude                         send Claude Code through the proxy; undo: ctxra disconnect claude
-ctxra audit [--json] [--apply-caps]          what your Claude Code sessions cost in the last 30 days, and caps that fit them
+ctxra audit [--json|--share|--apply-caps]    what your Claude Code sessions cost in the last 30 days, and caps that fit them
 ctxra proxy [--port 8787] [--upstream URL]   run the metering proxy
 ctxra metrics [--json|--prometheus]          live proxy metrics, or the local ledger
 ctxra handoff create|show|list|validate      handoff packets
 ctxra handoff auto                           draft one from a Claude Code session log, without a model
 ```
 
-`ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--data-dir`, `--quiet`.
+`ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--data-dir`, `--quiet`. `ctxra audit --share` prints four anonymous lines — period, sessions, cost at API list prices, prompt-cache hit rate, and the cost of cache rebuilds after 60+ idle minutes — to paste on X, Hacker News or Slack. Totals only: no paths, session ids or project names.
 
 ### Endpoints
 

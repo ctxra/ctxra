@@ -314,6 +314,23 @@ function formatAudit(config: CtxraConfig, claude: ClaudeInstall, logs: LogAudit)
   return lines.join('\n');
 }
 
+/** Four anonymous lines to paste on X, Hacker News or Slack. Only totals go in: no path, session id, project name or prompt can reach this string. */
+function formatAuditShare(logs: LogAudit): string {
+  if (logs.responses === 0) {
+    return `No Claude Code sessions from the last ${AUDIT_DAYS} days on this computer, so there is nothing to share yet.\n`;
+  }
+  const count = (n: number): string => n.toLocaleString('en-US');
+  const share = logs.costUsd > 0 ? logs.idleExtraUsd / logs.costUsd : 0;
+  return (
+    [
+      `Claude Code, last ${AUDIT_DAYS} days · ${count(logs.sessions)} sessions · ${fmtUsd(logs.costUsd)} at API list prices · ${fmtPct(logs.cacheHitRatio)} prompt-cache hit rate`,
+      `Cache rebuilt after 60+ idle minutes: ${count(logs.idleRewrites)} times · ${fmtUsd(logs.idleExtraUsd)} extra · ${fmtPct(share)} of the cost`,
+      'Measured with ctxra audit. Totals only; logs stay on this computer.',
+      'github.com/ctxra/ctxra',
+    ].join('\n') + '\n'
+  );
+}
+
 async function cmdAudit(args: string[], io: CliIO): Promise<number> {
   const usage = `Usage: ctxra audit [options]
 
@@ -322,13 +339,14 @@ Calls no API and prints totals only: no prompts, paths, or session ids.
 
 Options:
   --json              Print the totals as JSON
+  --share             Print four anonymous lines to paste on X, Hacker News or Slack
   --apply-caps        Raise the caps that these days were above to the suggested ones
   --config <path>     Config file with your prices and caps (default .ctxra/config.json)
   -h, --help          Show this help
 `;
   const parsed = parseOptions(
     args,
-    { json: { type: 'boolean' }, 'apply-caps': { type: 'boolean' }, config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    { json: { type: 'boolean' }, share: { type: 'boolean' }, 'apply-caps': { type: 'boolean' }, config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
     usage,
     io,
   );
@@ -337,10 +355,22 @@ Options:
     io.stdout(usage);
     return 0;
   }
+  if (parsed.values.share === true) {
+    for (const other of ['json', 'apply-caps']) {
+      if (parsed.values[other] === true) {
+        io.stderr(`--share cannot be used with --${other}\n`);
+        return 1;
+      }
+    }
+  }
   const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'));
   if (!loaded) return 1;
   const [claude, logs] = runAudit(loaded.config, io);
   if (parsed.values['apply-caps'] === true) return applyCaps(loaded, logs, io);
+  if (parsed.values.share === true) {
+    io.stdout(formatAuditShare(logs));
+    return 0;
+  }
   const report = { claude, days: AUDIT_DAYS, ...logs, suggestedCaps: suggestCaps(loaded.config.budgets, logs) };
   io.stdout(parsed.values.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatAudit(loaded.config, claude, logs));
   return 0;

@@ -50,7 +50,7 @@ claude "refactor the parser"     # metered, guarded, and blocked at the caps
 | Command | Options |
 | --- | --- |
 | `init` | `--force`, `--config <path>` |
-| `audit` | `--json`, `--apply-caps`, `--config <path>` |
+| `audit` | `--json`, `--share`, `--apply-caps`, `--config <path>` |
 | `connect claude` | `--config <path>` |
 | `disconnect claude` | |
 | `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--quiet` |
