@@ -658,7 +658,10 @@ async function handleMetered(
       });
       return;
     }
-    const message = `Ctxra blocked this request: ${blocking.map((reason) => reason.message).join('; ')}. Adjust budgets or loopGuard in .ctxra/config.json, or wait for the cap to reset.`;
+    const advice = isLoop
+      ? 'Tell the agent to try something else, or change loopGuard in .ctxra/config.json and restart the proxy.'
+      : 'Raise the cap in .ctxra/config.json and restart the proxy, or wait for the cap to reset.';
+    const message = `Ctxra blocked this request: ${blocking.map((reason) => reason.message).join('; ')}. ${advice}`;
     sendJson(res, status, errorBody('ctxra_blocked', message, { reasons: decision.reasons }), {
       'x-ctxra-action': 'block',
       'x-ctxra-reasons': decision.reasons.map((reason) => reason.code).join(','),

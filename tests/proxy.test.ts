@@ -341,6 +341,7 @@ test('budget cap: blocks before reaching upstream with 429 and records the block
   assert.match(response.headers.get('x-ctxra-reasons') ?? '', /daily_tokens_cap/);
   const body = (await response.json()) as Record<string, any>;
   assert.equal(response.headers.get('x-should-retry'), 'false');
+  assert.match(body.error.message, /restart the proxy, or wait for the cap to reset/);
   assert.equal(body.error.type, 'ctxra_blocked');
   assert.ok(Array.isArray(body.error.reasons));
   assert.equal(upstream.hits.length, 0);
@@ -371,6 +372,7 @@ test('loop guard: the same request blocks at the cap without hitting upstream', 
   assert.match(third.headers.get('x-ctxra-reasons') ?? '', /loop_request_repeat/);
   assert.equal(third.headers.get('retry-after'), '10');
   assert.equal(third.headers.get('x-should-retry'), 'false');
+  assert.match(await third.clone().text(), /Tell the agent to try something else/);
 
   assert.equal(upstream.hits.length, 2);
 });
