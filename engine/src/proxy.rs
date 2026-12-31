@@ -1059,8 +1059,13 @@ async fn handle_metered(
         }
 
         let is_loop = blocked_by.iter().any(|code| code.starts_with("loop_"));
+        let advice = if is_loop {
+            "Tell the agent to try something else, or change loopGuard in .ctxra/config.json and restart the proxy."
+        } else {
+            "Raise the cap in .ctxra/config.json and restart the proxy, or wait for the cap to reset."
+        };
         let message = format!(
-            "Ctxra blocked this request: {}. Adjust budgets or loopGuard in .ctxra/config.json, or wait for the cap to reset.",
+            "Ctxra blocked this request: {}. {advice}",
             blocking
                 .iter()
                 .map(|reason| reason.message.clone())
@@ -1091,6 +1096,38 @@ async fn handle_metered(
     }
 
     forward_metered(state, parts, raw, path, query, decision, started).await
+}
+
+/// Waits for the provider. When the client hangs up first, this future is dropped, and the request
+/// is still written to the ledger.
+async fn or_hang_up<T>(
+    state: &ProxyState,
+    decision: &PreflightResult,
+    path: &str,
+    wait: impl std::future::Future<Output = T>,
+) -> T {
+    struct HangUp<F: FnMut()>(Option<F>);
+    impl<F: FnMut()> Drop for HangUp<F> {
+        fn drop(&mut self) {
+            if let Some(mut record) = self.0.take() {
+                record();
+            }
+        }
+    }
+    let mut hang_up = HangUp(Some(|| {
+        log_error(state, path, "client disconnected");
+        state.engine.record(
+            decision,
+            RecordOptions {
+                outcome: RecordOutcome::Error,
+                http_status: Some(502),
+                ..Default::default()
+            },
+        );
+    }));
+    let done = wait.await;
+    hang_up.0 = None;
+    done
 }
 
 async fn upstream_failure(
@@ -1160,7 +1197,8 @@ async fn forward_metered(
         .headers(headers)
         .body(raw);
 
-    let sent = tokio::time::timeout(timeout, request.send()).await;
+    let send = tokio::time::timeout(timeout, request.send());
+    let sent = or_hang_up(&state, &decision, &path, send).await;
     let resp = match sent {
         Err(_) => {
             let msg = format!("upstream timeout after {}ms", js_f64_string(timeout_ms));
@@ -1218,7 +1256,8 @@ async fn forward_metered(
         return response_with(status, out_headers, Body::from_stream(stream));
     }
 
-    let body_result = tokio::time::timeout(timeout, resp.bytes()).await;
+    let read = tokio::time::timeout(timeout, resp.bytes());
+    let body_result = or_hang_up(&state, &decision, &path, read).await;
     let buf: Bytes = match body_result {
         Err(_) => {
             let msg = format!("upstream timeout after {}ms", js_f64_string(timeout_ms));

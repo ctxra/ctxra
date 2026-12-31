@@ -109,6 +109,10 @@ export const DEFAULT_PATTERNS: readonly SecretPattern[] = [
 /** A value that was already masked, for example in a pasted handoff packet. */
 export const isPlaceholder = (value: string): boolean => value.replace(/^["']/, '').startsWith(PLACEHOLDER_PREFIX);
 
+/** Real keys are long random text. Without a digit or capital it is a name, such as the CSS class `sk-circle-fade-dot-animation`. */
+const isPlainName = ({ id }: SecretPattern, match: string): boolean =>
+  (id === 'anthropic_key' || id === 'openai_key') && !/[A-Z0-9]/.test(match);
+
 function maskPreview(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length <= 8) return `${trimmed.slice(0, 1)}…(${value.length} chars)`;
@@ -167,6 +171,7 @@ export class RegexSecretGuard implements SecretGuard {
       const re = withGlobal(pattern.regex);
       text.replace(re, (...rawArgs: unknown[]): string => {
         const { match, offset, groups } = readReplaceArgs(rawArgs);
+        if (isPlainName(pattern, match)) return match;
         const secret = groups?.secret;
         if (secret !== undefined && secret !== '') {
           const rel = match.indexOf(secret);
@@ -201,6 +206,7 @@ export class RegexSecretGuard implements SecretGuard {
       const re = withGlobal(pattern.regex);
       out = out.replace(re, (...rawArgs: unknown[]): string => {
         const { match, offset, groups } = readReplaceArgs(rawArgs);
+        if (isPlainName(pattern, match)) return match;
         const secret = groups?.secret;
         if (secret !== undefined && secret !== '') {
           const placeholder = this.placeholderFor(secret);

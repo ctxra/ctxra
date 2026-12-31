@@ -979,6 +979,13 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
         return 1;
     };
     let config = loaded.config;
+    if !loaded.unknown_settings.is_empty() {
+        io.err(&format!(
+            "Warning: {} has names Ctxra does not know, so they do nothing: {}\n",
+            display_path(&io.cwd, &loaded.config_path),
+            loaded.unknown_settings.join(", ")
+        ));
+    }
 
     let logger: Option<ProxyLogger> = if cmd.quiet {
         None
@@ -2030,7 +2037,7 @@ mod tests {
         let dir = temp_dir("help");
         let (code, out, _) = cli(&dir, &["--version"]).await;
         assert_eq!(code, 0);
-        assert_eq!(out.trim(), "0.1.2");
+        assert_eq!(out.trim(), "0.1.3");
 
         let (code, out, _) = cli(&dir, &[]).await;
         assert_eq!(code, 0);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from './tokens.js';
 
-export const CTXRA_VERSION = '0.1.2';
+export const CTXRA_VERSION = '0.1.3';
 export const CONFIG_VERSION = 1;
 
 export const PRICING_NOTE =
@@ -121,6 +121,8 @@ export interface LoadedConfig {
   config: CtxraConfig;
   configPath: string;
   fileExists: boolean;
+  /** Names in the config file that Ctxra does not know, such as `budgets.dailyUSD`. They have no effect. */
+  unknownSettings: string[];
 }
 
 export function defaultConfig(): CtxraConfig {
@@ -373,6 +375,22 @@ function envPatch(env: NodeJS.ProcessEnv): Record<string, unknown> {
   return patch;
 }
 
+function unknownSettings(file: Record<string, unknown>): string[] {
+  const rates = Object.fromEntries(PRICE_FIELDS.map((field) => [field, 0]));
+  const priceRow = { ...rates, longContext: { ...rates, overPromptTokens: 0 } };
+  const unknown: string[] = [];
+  const visit = (value: Record<string, unknown>, known: Record<string, unknown>, prefix: string): void => {
+    for (const [key, child] of Object.entries(value)) {
+      const name = prefix + key;
+      const inner = prefix === 'prices.' ? priceRow : Object.hasOwn(known, key) ? known[key] : undefined;
+      if (inner === undefined) unknown.push(name);
+      else if (isRecord(child) && isRecord(inner)) visit(child, inner, `${name}.`);
+    }
+  };
+  visit(file, { ...defaultConfig() }, '');
+  return unknown;
+}
+
 /**
  * Load config with the precedence: defaults < `.ctxra/config.json` < `CTXRA_*` env vars < explicit overrides.
  */
@@ -383,6 +401,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
 
   let config = defaultConfig();
   let fileExists = false;
+  let unknown: string[] = [];
 
   if (fs.existsSync(configPath)) {
     fileExists = true;
@@ -395,6 +414,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
     }
     if (!isRecord(parsed)) throw new Error(`Config at ${configPath} must be a JSON object`);
     config = mergeConfig(config, parsed, configPath);
+    unknown = unknownSettings(parsed);
   }
 
   config = mergeConfig(config, envPatch(env), 'environment');
@@ -403,7 +423,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   // A block threshold below the warn threshold would make `warn` unreachable.
   config.loopGuard.blockThreshold = Math.max(config.loopGuard.blockThreshold, config.loopGuard.repeatThreshold);
 
-  return { config, configPath, fileExists };
+  return { config, configPath, fileExists, unknownSettings: unknown };
 }
 
 export interface ResolvedPrice {

@@ -399,8 +399,18 @@ impl ToolStep {
     }
 }
 
+/// Text the user typed, not a note that the agent added by itself.
+fn is_typed_text(block: &serde_json::Map<String, Value>) -> bool {
+    if block.get("type").and_then(|v| v.as_str()) != Some("text") {
+        return false;
+    }
+    let text = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let text = text.trim();
+    !text.is_empty() && !text.starts_with("<system-reminder>")
+}
+
 /// The tool steps at the end of the conversation, oldest first. Empty unless the
-/// request ends with a tool result; a plain user message starts over. Ids are left
+/// request ends with a tool result; words from the user start over. Ids are left
 /// out, so the same call with the same result is the same step.
 fn trailing_tool_steps(body: &serde_json::Map<String, Value>) -> Vec<ToolStep> {
     let items = match (body.get("messages"), body.get("input")) {
@@ -444,6 +454,10 @@ fn trailing_tool_steps(body: &serde_json::Map<String, Value>) -> Vec<ToolStep> {
             steps.clear();
             current = ToolStep::default();
             continue;
+        }
+        // Claude Code puts what the user typed after a stop next to the last tool result.
+        if role == "user" && blocks.iter().any(|block| is_typed_text(block)) {
+            steps.clear();
         }
         for block in &blocks {
             if text(block.get("type")) == "tool_use" {
@@ -2437,6 +2451,29 @@ mod tests {
         assert_eq!(
             run_steps(steps.collect()),
             vec![Allow, Allow, Warn, Warn, Block]
+        );
+    }
+
+    #[test]
+    fn loop_guard_words_typed_next_to_a_tool_result_start_over() {
+        let action_after = |text: &str| {
+            let mut steps: Vec<Vec<Value>> = (0..5)
+                .map(|i| tool_step(i, json!({"file": "a.ts"}), SAME_RESULT))
+                .collect();
+            let content = steps[4][1]["content"].as_array_mut().unwrap();
+            content.push(json!({"type": "text", "text": text}));
+            let same_again = (5..9).map(|i| tool_step(i, json!({"file": "a.ts"}), SAME_RESULT));
+            steps.extend(same_again);
+            run_steps(steps).split_off(4)
+        };
+        use Action::{Block, Warn};
+        assert_eq!(
+            action_after("try another way"),
+            vec![Warn, Warn, Warn, Warn, Block]
+        );
+        assert_eq!(
+            action_after("<system-reminder>\nnote\n</system-reminder>"),
+            vec![Block; 5]
         );
     }
 

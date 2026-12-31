@@ -63,7 +63,7 @@ async fn upstream_handler(State(state): State<UpstreamState>, req: Request<Body>
     }
 
     // A test can script the stream itself: metadata.sse lists the raw chunks, and
-    // metadata.hang keeps the connection open after them.
+    // metadata.hang keeps the connection open after them. With hang alone it never answers.
     let script = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null)["metadata"].clone();
     if let Some(chunks) = script["sse"].as_array() {
         let chunks: Vec<Result<String, std::io::Error>> = chunks
@@ -81,6 +81,10 @@ async fn upstream_handler(State(state): State<UpstreamState>, req: Request<Body>
             .header("content-type", "text/event-stream")
             .body(body)
             .unwrap();
+    }
+
+    if script["hang"] == true {
+        return std::future::pending().await;
     }
 
     if state.stream {
@@ -261,7 +265,7 @@ async fn health_reports_status_upstream_budget_and_pricing_note() {
 
     assert_eq!(body["status"], "ok");
     assert_eq!(body["service"], "ctxra");
-    assert_eq!(body["version"], "0.1.2");
+    assert_eq!(body["version"], "0.1.3");
     assert!(body["uptimeSeconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(body["upstream"], h.upstream.url);
     assert_eq!(body["budget"]["action"], "allow");
@@ -540,6 +544,33 @@ async fn stream_cut_by_the_client_is_still_charged() {
 }
 
 #[tokio::test]
+async fn a_request_cancelled_before_the_first_answer_is_recorded_without_cost() {
+    let h = start_harness(json!({}), false, None).await;
+    let mut body = message_body("hello");
+    body["metadata"] = json!({"hang": true});
+    let url = h.proxy.url.clone();
+    let request = tokio::spawn(async move { post(&url, "/v1/messages", &body).await });
+    let pause = std::time::Duration::from_millis(10);
+    while h.upstream.hits.lock().unwrap().is_empty() {
+        tokio::time::sleep(pause).await;
+    }
+    request.abort();
+    let mut metrics = Value::Null;
+    for _ in 0..200 {
+        metrics = metrics_json(&h.proxy.url).await;
+        if metrics["requestStats"]["total"] == 1 {
+            break;
+        }
+        tokio::time::sleep(pause).await;
+    }
+    assert_eq!(metrics["requestStats"]["errors"], 1);
+    assert_eq!(metrics["costUsd"].as_f64(), Some(0.0));
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+#[tokio::test]
 async fn hanging_up_after_the_last_event_is_not_an_interruption() {
     let h = start_harness(json!({}), true, None).await;
     let chunks = vec![
@@ -671,6 +702,11 @@ async fn budget_cap_blocks_before_upstream_with_429_and_records_the_block() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "ctxra_blocked");
     assert!(body["error"]["reasons"].is_array());
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("restart the proxy, or wait for the cap to reset"),
+        "{message}"
+    );
     assert_eq!(h.upstream.hits.lock().unwrap().len(), 0);
 
     let metrics = metrics_json(&h.proxy.url).await;
@@ -720,6 +756,11 @@ async fn loop_guard_blocks_the_same_request_at_the_cap_without_hitting_upstream(
         .contains("loop_request_repeat"));
     assert_eq!(third.headers().get("retry-after").unwrap(), "10");
     assert_eq!(third.headers().get("x-should-retry").unwrap(), "false");
+    let text = third.text().await.unwrap();
+    assert!(
+        text.contains("Tell the agent to try something else"),
+        "{text}"
+    );
     assert_eq!(h.upstream.hits.lock().unwrap().len(), 2);
 
     h.proxy.close().await;

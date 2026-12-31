@@ -181,9 +181,16 @@ interface ToolStep {
   results: string[];
 }
 
+/** Text the user typed, not a note that the agent added by itself. */
+function isTypedText(block: Record<string, unknown>): boolean {
+  if (block.type !== 'text' || typeof block.text !== 'string') return false;
+  const text = block.text.trim();
+  return text !== '' && !text.startsWith('<system-reminder>');
+}
+
 /**
  * The tool steps at the end of the conversation, oldest first. Empty unless the
- * request ends with a tool result; a plain user message starts over. Ids are left
+ * request ends with a tool result; words from the user start over. Ids are left
  * out, so the same call with the same result is the same step.
  */
 function trailingToolSteps(body: Record<string, unknown>): ToolStep[] {
@@ -217,6 +224,8 @@ function trailingToolSteps(body: Record<string, unknown>): ToolStep[] {
       continue;
     }
     for (const block of results) current.results.push(extractContentText(block.content));
+    // Claude Code puts what the user typed after a stop next to the last tool result.
+    if (item.role === 'user' && blocks.some(isTypedText)) steps = [];
     for (const block of blocks) if (block.type === 'tool_use') call(block.name, block.input);
     if (Array.isArray(item.tool_calls)) {
       for (const c of item.tool_calls) if (isRecord(c) && isRecord(c.function)) call(c.function.name, c.function.arguments);

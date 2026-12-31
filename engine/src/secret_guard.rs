@@ -139,6 +139,15 @@ pub(crate) fn is_placeholder(value: &str) -> bool {
         .starts_with(PLACEHOLDER_PREFIX)
 }
 
+/// Real keys are long random text. Without a digit or capital it is a name, such as the CSS class
+/// `sk-circle-fade-dot-animation`.
+fn is_plain_name(pattern: &SecretPattern, found: &str) -> bool {
+    matches!(pattern.id.as_str(), "anthropic_key" | "openai_key")
+        && !found
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 fn mask_preview(value: &str) -> String {
     let trimmed = value.trim();
     let len = value.encode_utf16().count();
@@ -215,6 +224,9 @@ impl RegexSecretGuard {
         let mut found = Vec::new();
         for (rule, pattern) in self.patterns.iter().enumerate() {
             for caps in pattern.regex.captures_iter(text) {
+                if is_plain_name(pattern, &caps[0]) {
+                    continue;
+                }
                 let secret = caps.name("secret").filter(|s| !s.as_str().is_empty());
                 if let Some(hit) = secret.or_else(|| caps.get(0)) {
                     found.push((rule, hit.range()));
@@ -265,7 +277,7 @@ impl RegexSecretGuard {
                     Some(m) => m,
                     None => continue,
                 };
-                if m.start() < cursor {
+                if m.start() < cursor || is_plain_name(pattern, m.as_str()) {
                     continue;
                 }
                 let (sec_start, sec_end) =
@@ -433,6 +445,25 @@ mod tests {
             assert!(finding.preview.len() < 40);
             assert!(!finding.preview.contains(&openai));
         }
+    }
+
+    #[test]
+    fn names_that_start_like_a_key_are_left_alone() {
+        let mut g = create_secret_guard();
+        for name in [
+            ".sk-circle-fade-dot-animation { color: red }",
+            "npm i sk-learn-pipeline-helpers-extended",
+            "<sk-ant-design-table-cell-wrapper>",
+        ] {
+            assert!(g.scan(name).is_empty(), "{name}");
+            assert_eq!(g.redact(name).text, name);
+        }
+        let mixed = format!(".sk-circle-fade-dot-animation {}", openai_key());
+        assert_eq!(g.scan(&mixed).len(), 1);
+        assert_eq!(
+            g.redact(&mixed).text,
+            ".sk-circle-fade-dot-animation [CTXRA_SECRET_1]"
+        );
     }
 
     #[test]

@@ -725,6 +725,8 @@ pub struct LoadedConfig {
     pub config: CtxraConfig,
     pub config_path: PathBuf,
     pub file_exists: bool,
+    /// Names in the config file that Ctxra does not know, such as `budgets.dailyUSD`. They have no effect.
+    pub unknown_settings: Vec<String>,
 }
 
 fn resolve_from(cwd: &Path, path: &str) -> PathBuf {
@@ -734,6 +736,37 @@ fn resolve_from(cwd: &Path, path: &str) -> PathBuf {
     } else {
         cwd.join(p)
     }
+}
+
+fn unknown_settings(file: &Value) -> Vec<String> {
+    fn visit(value: &Value, known: &Value, row: &Value, prefix: &str, unknown: &mut Vec<String>) {
+        for (key, child) in value.as_object().into_iter().flatten() {
+            let name = format!("{prefix}{key}");
+            let inner = match prefix {
+                "prices." => Some(row),
+                _ => known.get(key),
+            };
+            match inner {
+                None => unknown.push(name),
+                Some(inner) if inner.is_object() => {
+                    visit(child, inner, row, &format!("{name}."), unknown)
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let mut row = serde_json::Map::new();
+    for field in PRICE_FIELDS {
+        row.insert(field.to_string(), Value::Null);
+    }
+    let mut long = row.clone();
+    long.insert("overPromptTokens".to_string(), Value::Null);
+    row.insert("longContext".to_string(), Value::Object(long));
+
+    let known = serde_json::to_value(default_config()).unwrap_or_default();
+    let mut unknown = Vec::new();
+    visit(file, &known, &Value::Object(row), "", &mut unknown);
+    unknown
 }
 
 /// Load config with the precedence: defaults < `.ctxra/config.json` < `CTXRA_*` env vars < explicit overrides.
@@ -746,6 +779,7 @@ pub fn load_config(options: &LoadConfigOptions) -> Result<LoadedConfig, String> 
 
     let mut config = default_config();
     let mut file_exists = false;
+    let mut unknown = Vec::new();
 
     if config_path.exists() {
         file_exists = true;
@@ -760,6 +794,7 @@ pub fn load_config(options: &LoadConfigOptions) -> Result<LoadedConfig, String> 
             ));
         }
         config = merge_config(&config, &parsed, &config_path.display().to_string())?;
+        unknown = unknown_settings(&parsed);
     }
 
     let process_env: HashMap<String, String>;
@@ -785,6 +820,7 @@ pub fn load_config(options: &LoadConfigOptions) -> Result<LoadedConfig, String> 
         config,
         config_path,
         file_exists,
+        unknown_settings: unknown,
     })
 }
 
@@ -967,6 +1003,39 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.config.budgets.daily_usd, 3.0);
         assert_eq!(loaded.config.proxy.port, 0);
+    }
+
+    #[test]
+    fn load_config_lists_names_it_does_not_know() {
+        let dir = temp_dir("unknown");
+        let path = dir.join("config.json");
+        let load = |config: &Value| {
+            std::fs::write(&path, config.to_string()).unwrap();
+            load_config(&LoadConfigOptions {
+                cwd: dir.clone(),
+                config_path: Some("config.json"),
+                env: Some(&empty_env()),
+                overrides: None,
+            })
+            .unwrap()
+            .unknown_settings
+        };
+        let own = serde_json::to_value(default_config()).unwrap();
+        assert!(load(&own).is_empty(), "what `ctxra init` writes is known");
+        let config = json!({
+            "budgets": {"dailyUSD": 1, "dailyUsd": 1},
+            "loopguard": {"enabled": false},
+            "prices": {"my-model": {"input": 1, "longContext": {"over": 1, "overPromptTokens": 5}}},
+        });
+        assert_eq!(
+            load(&config),
+            [
+                "budgets.dailyUSD",
+                "loopguard",
+                "prices.my-model.input",
+                "prices.my-model.longContext.over"
+            ]
+        );
     }
 
     #[test]

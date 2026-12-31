@@ -504,6 +504,11 @@ Options:
   const loaded = loadConfigOrReport(io, strOpt(parsed.values, 'config'), overrides);
   if (!loaded) return 1;
   const config = loaded.config;
+  if (loaded.unknownSettings.length > 0) {
+    io.stderr(
+      `Warning: ${displayPath(io.cwd, loaded.configPath)} has names Ctxra does not know, so they do nothing: ${loaded.unknownSettings.join(', ')}\n`,
+    );
+  }
 
   const logger =
     parsed.values.quiet === true
