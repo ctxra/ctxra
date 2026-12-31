@@ -44,7 +44,7 @@ async function fakeUpstream(options: { stream?: boolean; usage?: Record<string, 
       }
 
       // A test can script the stream itself: metadata.sse lists the raw chunks, and
-      // metadata.hang keeps the connection open after them.
+      // metadata.hang keeps the connection open after them. With hang alone it never answers.
       const script = (JSON.parse(hits[hits.length - 1]?.body || '{}') as { metadata?: { sse?: string[]; hang?: boolean } }).metadata;
       if (script?.sse) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -52,6 +52,7 @@ async function fakeUpstream(options: { stream?: boolean; usage?: Record<string, 
         if (!script.hang) res.end();
         return;
       }
+      if (script?.hang) return;
 
       if (options.stream === true) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
@@ -289,6 +290,22 @@ test('stream cut by the client: what was already produced is still charged', asy
   assert.equal(snapshot.tokens.input, 100_000);
   assert.equal(snapshot.tokens.output, 100);
   assert.equal(snapshot.costUsd, 0.3015);
+});
+
+test('a request cancelled before the first answer is recorded without cost', async () => {
+  const { proxy, upstream } = await startHarness();
+  const controller = new AbortController();
+  const body = JSON.stringify({ ...messageBody(), metadata: { hang: true } });
+  const cancelled = fetch(`${proxy.url}/v1/messages`, { method: 'POST', body, signal: controller.signal });
+  while (upstream.hits.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort();
+  await assert.rejects(cancelled);
+  for (let i = 0; i < 200 && proxy.engine.snapshot().requestStats.total === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const { requestStats, costUsd } = proxy.engine.snapshot();
+  assert.equal(requestStats.errors, 1);
+  assert.equal(costUsd, 0);
 });
 
 test('hanging up after the last event is not an interruption', async () => {

@@ -45,6 +45,21 @@ test('scan: finds API keys, cloud credentials, and tokens', () => {
   }
 });
 
+test('names that start like a key are left alone', () => {
+  const g = guard();
+  for (const name of [
+    '.sk-circle-fade-dot-animation { color: red }',
+    'npm i sk-learn-pipeline-helpers-extended',
+    '<sk-ant-design-table-cell-wrapper>',
+  ]) {
+    assert.deepEqual(g.scan(name), [], name);
+    assert.equal(g.redact(name).text, name);
+  }
+  const mixed = `.sk-circle-fade-dot-animation ${OPENAI_KEY}`;
+  assert.equal(g.scan(mixed).length, 1);
+  assert.equal(g.redact(mixed).text, '.sk-circle-fade-dot-animation [CTXRA_SECRET_1]');
+});
+
 test('scan: does not modify state — restore is a no-op', () => {
   const g = guard();
   const text = `token=${OPENAI_KEY}`;
