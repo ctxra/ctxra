@@ -2,6 +2,16 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
+## v0.1.4 (2026-12-31)
+
+### Added
+
+- `ctxra audit --share` prints four anonymous lines to paste on X, Hacker News or Slack: period, sessions, cost at API list prices, cache hit rate and the cost of idle cache rebuilds. Totals only: no paths, session ids or project names.
+
+### Documentation
+
+- The docs say which agents were tested, which is only Claude Code so far, and that Remote Control is off while Claude Code is connected.
+
 ## v0.1.3 (2026-12-31)
 
 ### Fixed
