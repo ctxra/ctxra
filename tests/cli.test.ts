@@ -390,6 +390,38 @@ test('audit --json: counts each response once, also when a resumed session copie
   assert.deepEqual([costUsd, cacheHitRatio, idleExtraUsd].map((n: number) => n.toFixed(4)), ['2.9662', '0.2008', '2.0400']);
 });
 
+test('audit --share: four anonymous lines, no path or session id', async () => {
+  const dir = tempDir();
+  const { code, out } = await cliWithEnv(dir, { CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'audit', '--share');
+  assert.equal(code, 0);
+  assert.equal(
+    out,
+    `Claude Code, last 30 days · 3 sessions · $2.97 at API list prices · 20.1% prompt-cache hit rate\nCache rebuilt after 60+ idle minutes: 3 times · $2.04 extra · 68.8% of the cost\nMeasured with ctxra audit. Totals only; logs stay on this computer.\ngithub.com/ctxra/ctxra\n`,
+  );
+  const [first, second, third, link, ...rest] = out.trimEnd().split('\n');
+  assert.deepEqual([first.includes('/'), second.includes('/'), third.includes('/')], [false, false, false]);
+  assert.equal(link, 'github.com/ctxra/ctxra');
+  assert.equal(rest.length, 0);
+  assert.doesNotMatch(out, /secret plan|private|"s1"|work-a|\.jsonl|\.claude/);
+  assert.ok(!out.includes(CLAUDE_HOME) && !out.includes(dir));
+  assert.match((await cli(dir, 'audit', '--help')).out, /--share/);
+});
+
+test('audit --share: says there is nothing to share without logs', async () => {
+  const { code, out } = await cli(tempDir(), 'audit', '--share');
+  assert.equal(code, 0);
+  assert.equal(out, 'No Claude Code sessions from the last 30 days on this computer, so there is nothing to share yet.\n');
+});
+
+test('audit --share: refuses --json and --apply-caps', async () => {
+  for (const other of ['json', 'apply-caps']) {
+    const { code, out, err } = await cliWithEnv(tempDir(), { CLAUDE_CONFIG_DIR: CLAUDE_HOME }, 'audit', '--share', `--${other}`);
+    assert.equal(code, 1);
+    assert.equal(out, '');
+    assert.match(err, new RegExp(`--share cannot be used with --${other}`));
+  }
+});
+
 test('audit: explains itself when there is no log and no client', async () => {
   const { code, out } = await cli(tempDir(), 'audit');
   assert.equal(code, 0);
