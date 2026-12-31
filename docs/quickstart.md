@@ -27,7 +27,7 @@ ctxra proxy
 ```
 
 ```
-ctxra proxy v0.1.0
+ctxra proxy v0.1.1
   listening   http://127.0.0.1:8787
   upstream    https://api.anthropic.com
   ledger      /repo/.ctxra/usage.jsonl
