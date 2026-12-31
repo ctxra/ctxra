@@ -63,7 +63,7 @@ async fn upstream_handler(State(state): State<UpstreamState>, req: Request<Body>
     }
 
     // A test can script the stream itself: metadata.sse lists the raw chunks, and
-    // metadata.hang keeps the connection open after them.
+    // metadata.hang keeps the connection open after them. With hang alone it never answers.
     let script = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null)["metadata"].clone();
     if let Some(chunks) = script["sse"].as_array() {
         let chunks: Vec<Result<String, std::io::Error>> = chunks
@@ -81,6 +81,10 @@ async fn upstream_handler(State(state): State<UpstreamState>, req: Request<Body>
             .header("content-type", "text/event-stream")
             .body(body)
             .unwrap();
+    }
+
+    if script["hang"] == true {
+        return std::future::pending().await;
     }
 
     if state.stream {
@@ -534,6 +538,33 @@ async fn stream_cut_by_the_client_is_still_charged() {
     assert_eq!(metrics["tokens"]["input"], 100_000);
     assert_eq!(metrics["tokens"]["output"], 100);
     assert_eq!(metrics["costUsd"], 0.3015);
+
+    h.proxy.close().await;
+    h.upstream.handle.abort();
+}
+
+#[tokio::test]
+async fn a_request_cancelled_before_the_first_answer_is_recorded_without_cost() {
+    let h = start_harness(json!({}), false, None).await;
+    let mut body = message_body("hello");
+    body["metadata"] = json!({"hang": true});
+    let url = h.proxy.url.clone();
+    let request = tokio::spawn(async move { post(&url, "/v1/messages", &body).await });
+    let pause = std::time::Duration::from_millis(10);
+    while h.upstream.hits.lock().unwrap().is_empty() {
+        tokio::time::sleep(pause).await;
+    }
+    request.abort();
+    let mut metrics = Value::Null;
+    for _ in 0..200 {
+        metrics = metrics_json(&h.proxy.url).await;
+        if metrics["requestStats"]["total"] == 1 {
+            break;
+        }
+        tokio::time::sleep(pause).await;
+    }
+    assert_eq!(metrics["requestStats"]["errors"], 1);
+    assert_eq!(metrics["costUsd"].as_f64(), Some(0.0));
 
     h.proxy.close().await;
     h.upstream.handle.abort();
