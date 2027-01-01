@@ -16,7 +16,7 @@ migration. Behaviour changes land in both engines, with matching tests, until th
 ```bash
 cd engine
 cargo build --release
-./target/release/ctxra --version   # 0.1.5
+./target/release/ctxra --version   # 0.1.6
 ```
 
 Requires a stable Rust toolchain (edition 2021) and a C compiler/linker for `ring`'s
