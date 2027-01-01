@@ -4,5 +4,6 @@ export * from './core/finops.js';
 export * from './core/handoff.js';
 export * from './core/claude-log.js';
 export * from './core/handoff-store.js';
+export * from './core/idle-handoff.js';
 export * from './core/secret-guard.js';
 export * from './proxy/server.js';

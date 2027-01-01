@@ -126,6 +126,8 @@ pub struct IdleGuardSettings {
     pub min_extra_usd: f64,
     /// Stop the first request after the cache expired once, so the user can hand off instead. Sending again continues.
     pub pause_on_expired: bool,
+    /// Pause like `pauseOnExpired`, with a handoff packet already drafted from the local session log.
+    pub auto_handoff: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +309,7 @@ pub fn default_config() -> CtxraConfig {
             warn_after_minutes: 50.0,
             min_extra_usd: 1.0,
             pause_on_expired: false,
+            auto_handoff: false,
         },
         secret_guard: SecretGuardSettings::default(),
         prices,
@@ -564,6 +567,7 @@ pub fn merge_config(
         for (field, target) in [
             ("enabled", &mut guard.enabled),
             ("pauseOnExpired", &mut guard.pause_on_expired),
+            ("autoHandoff", &mut guard.auto_handoff),
         ] {
             match g.get(field) {
                 None => {}
@@ -1105,7 +1109,7 @@ mod tests {
         let guard = merge(serde_json::json!({"pauseOnExpired": true, "minExtraUsd": 2}))
             .unwrap()
             .idle_guard;
-        assert!(guard.enabled && guard.pause_on_expired);
+        assert!(guard.enabled && guard.pause_on_expired && !guard.auto_handoff);
         assert_eq!((guard.warn_after_minutes, guard.min_extra_usd), (50.0, 2.0));
         assert_eq!(
             merge(serde_json::json!({"pauseOnExpired": "yes"})).unwrap_err(),

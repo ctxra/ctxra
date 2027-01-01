@@ -397,6 +397,8 @@ export interface IdleCheck {
   tokens: number;
   /** What writing them costs on top of reading them from the cache; 0 when there is nothing to report. */
   extraUsd: number;
+  /** The packet drafted for this return, if there is one. */
+  handoffId: string | null;
 }
 
 export interface PreflightResult {
@@ -406,6 +408,8 @@ export interface PreflightResult {
   features: RequestFeatures;
   loop: LoopCheck;
   idle: IdleCheck;
+  /** Set when this session's first message carries a packet that was drafted for an idle session. */
+  fromHandoffId: string | null;
   budget: BudgetCheck;
   now: number;
 }
@@ -453,6 +457,14 @@ export interface UsageRecord {
   idleAction: Action;
   /** Estimated extra cost of continuing after the cache expired; 0 when it had not. */
   idleExtraUsd: number;
+  /** How long the session was idle before this late request; 0 when its cache had not expired. */
+  idleMs: number;
+  /** Estimated tokens that continuing writes to the cache again. */
+  idleTokens: number;
+  /** The packet drafted for this return. On a request that was not blocked, the user continued anyway. */
+  handoffId: string | null;
+  /** The drafted packet this session started from; on its first request only. */
+  fromHandoffId: string | null;
   duplicatePrefix: boolean;
   prefixTokens: number;
   promptTokensEst: number;
@@ -568,6 +580,7 @@ const MINUTE_MS = 60_000;
 const CACHE_TTL_5M_MS = 5 * MINUTE_MS;
 const CACHE_TTL_1H_MS = 60 * MINUTE_MS;
 const IDLE_SESSION_SHOWN_MS = 24 * CACHE_TTL_1H_MS;
+const MAX_OPEN_HANDOFFS = 20;
 const PREFIX_TTL_MS = 30 * 60_000;
 const MAX_SEEN_PREFIXES = 1000;
 
@@ -596,6 +609,8 @@ interface CachedContext {
   promptTokensEst: number;
   /** The user was already asked once since the cache expired. */
   paused: boolean;
+  /** The packet drafted since the cache expired. */
+  handoffId: string | null;
 }
 
 /** Caches belong to one model; subagents have their own. */
@@ -712,6 +727,10 @@ function parseUsageRecord(raw: unknown): UsageRecord | null {
     loopRepeats: numOrZero(raw.loopRepeats),
     idleAction,
     idleExtraUsd: numOrZero(raw.idleExtraUsd),
+    idleMs: numOrZero(raw.idleMs),
+    idleTokens: numOrZero(raw.idleTokens),
+    handoffId: cleanId(raw.handoffId),
+    fromHandoffId: cleanId(raw.fromHandoffId),
     duplicatePrefix: raw.duplicatePrefix === true,
     prefixTokens: numOrZero(raw.prefixTokens),
     promptTokensEst: numOrZero(raw.promptTokensEst),
@@ -744,6 +763,8 @@ export class FinOpsEngine {
   private loopWindow: LoopEntry[];
   private cachedContexts: Map<string, CachedContext>;
   private seenPrefixes: Map<string, number>;
+  /** Drafted packets that no session has started from yet, with the session each came from. */
+  private openHandoffs: Map<string, string>;
 
   constructor(options: FinOpsEngineOptions) {
     this.config = options.config;
@@ -765,6 +786,7 @@ export class FinOpsEngine {
     this.loopWindow = [];
     this.cachedContexts = new Map();
     this.seenPrefixes = new Map();
+    this.openHandoffs = new Map();
 
     this.loadLedger();
   }
@@ -821,7 +843,26 @@ export class FinOpsEngine {
       this.cachedContexts.get(contextKey(caller.sessionId ?? '', caller.agentId, features.model))!.paused = true;
     }
 
-    return { caller, action, reasons, features, loop, idle, budget, now };
+    return { caller, action, reasons, features, loop, idle, fromHandoffId: this.findHandoff(body, caller), budget, now };
+  }
+
+  /** Notes the packet that was drafted for a paused request, so the request and its repeats are recorded with it. */
+  attachHandoff(decision: PreflightResult, handoffId: string): void {
+    decision.idle.handoffId = handoffId;
+    const { caller, features } = decision;
+    const context = this.cachedContexts.get(contextKey(caller.sessionId ?? '', caller.agentId, features.model));
+    if (context) context.handoffId = handoffId;
+  }
+
+  /** The drafted packet in the first message of another session. Later messages can quote any packet. */
+  private findHandoff(body: unknown, caller: Caller): string | null {
+    if (this.openHandoffs.size === 0 || caller.sessionId === null || caller.agentId !== null || !isRecord(body)) return null;
+    const messages = body.messages ?? body.input;
+    const first = JSON.stringify(Array.isArray(messages) ? messages[0] : messages) ?? '';
+    for (const [id, from] of this.openHandoffs) {
+      if (from !== caller.sessionId && first.includes(id)) return id;
+    }
+    return null;
   }
 
   private checkLoop(features: RequestFeatures, caller: Caller, now: number): LoopCheck {
@@ -884,7 +925,7 @@ export class FinOpsEngine {
 
   private checkIdle(features: RequestFeatures, caller: Caller, now: number): IdleCheck {
     const cfg = this.config.idleGuard;
-    const none: IdleCheck = { action: 'allow', idleMs: 0, ttlMs: 0, tokens: 0, extraUsd: 0 };
+    const none: IdleCheck = { action: 'allow', idleMs: 0, ttlMs: 0, tokens: 0, extraUsd: 0, handoffId: null };
     if (!cfg.enabled || caller.sessionId === null) return none;
     const context = this.cachedContexts.get(contextKey(caller.sessionId, caller.agentId, features.model));
     if (!context || now - context.at <= context.ttlMs) return none;
@@ -894,8 +935,8 @@ export class FinOpsEngine {
     const tokens = Math.floor(context.tokens * kept);
     const extraUsd = this.rewriteExtraUsd(context, tokens);
     if (extraUsd < cfg.minExtraUsd) return none;
-    const action = cfg.pauseOnExpired && !context.paused ? 'block' : 'warn';
-    return { action, idleMs: now - context.at, ttlMs: context.ttlMs, tokens, extraUsd };
+    const action = (cfg.pauseOnExpired || cfg.autoHandoff) && !context.paused ? 'block' : 'warn';
+    return { action, idleMs: now - context.at, ttlMs: context.ttlMs, tokens, extraUsd, handoffId: context.handoffId };
   }
 
   /** Sessions the user may want to hand off before (or instead of) coming back to them. */
@@ -931,7 +972,17 @@ export class FinOpsEngine {
     if (record.cacheCreation1hTokens > 0) ttlMs = CACHE_TTL_1H_MS;
     else if (record.cacheReadTokens === 0) ttlMs = CACHE_TTL_5M_MS;
     const { sessionId, agentId, model, promptTokensEst } = record;
-    this.cachedContexts.set(key, { sessionId, agentId, model, at: Date.parse(record.ts), ttlMs, tokens, promptTokensEst, paused: false });
+    this.cachedContexts.set(key, { sessionId, agentId, model, at: Date.parse(record.ts), ttlMs, tokens, promptTokensEst, paused: false, handoffId: null });
+  }
+
+  /** Keeps the packets a new session may start from, also when they are read back from the ledger. */
+  private trackHandoff(record: UsageRecord): void {
+    if (record.fromHandoffId !== null) this.openHandoffs.delete(record.fromHandoffId);
+    if (record.handoffId === null || record.sessionId === null || record.outcome !== 'blocked') return;
+    this.openHandoffs.set(record.handoffId, record.sessionId);
+    if (this.openHandoffs.size > MAX_OPEN_HANDOFFS) this.openHandoffs.delete(this.openHandoffs.keys().next().value!);
+    const context = this.cachedContexts.get(contextKey(record.sessionId, record.agentId, record.model));
+    if (context) context.handoffId = record.handoffId;
   }
 
   /** Evaluate current usage (optionally plus a projection) against the caps. */
@@ -1079,6 +1130,10 @@ export class FinOpsEngine {
       loopRepeats: decision.loop.repeats,
       idleAction: decision.idle.action,
       idleExtraUsd: Number(decision.idle.extraUsd.toFixed(10)),
+      idleMs: decision.idle.idleMs,
+      idleTokens: decision.idle.tokens,
+      handoffId: decision.idle.handoffId,
+      fromHandoffId: decision.fromHandoffId,
       duplicatePrefix,
       prefixTokens,
       promptTokensEst: features.promptTokens,
@@ -1139,6 +1194,7 @@ export class FinOpsEngine {
       t.idleExtraUsd += record.idleExtraUsd;
     }
     this.trackContext(record);
+    this.trackHandoff(record);
 
     const cappedTokens = Math.max(0, record.tokens - record.cacheReadTokens);
     if (record.dayKey === this.day.key) {

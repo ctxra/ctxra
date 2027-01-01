@@ -453,6 +453,38 @@ test('idle guard: pauseOnExpired stops one request and lets the next one through
   }
 });
 
+test('idle guard: the ledger links a late return to its packet and to the session started from it', () => {
+  const settings = { ...BIG_BUDGET, idleGuard: { autoHandoff: true } };
+  const first = idleHarness(settings);
+  first.answer(0, 200_000);
+  first.clock.now += 2 * 60 * MINUTE;
+  const paused = first.ask();
+  assert.equal(paused.action, 'block'); // autoHandoff pauses by itself
+  first.engine.attachHandoff(paused, 'ho_20261230_abc123');
+  first.engine.record(paused, { outcome: 'blocked', httpStatus: 403 });
+
+  // After a restart of the proxy the same return keeps its packet.
+  const { engine, clock, ask } = idleHarness(settings, first.dataDir);
+  clock.now = first.clock.now + MINUTE;
+  assert.equal(ask().idle.handoffId, 'ho_20261230_abc123');
+
+  const start = (sessionId: string, messages: unknown[], agentId: string | null = null) =>
+    engine.preflight({ model: 'claude-opus-5-5', messages }, { sessionId, agentId });
+  const packet = [{ role: 'user', content: '# Ctxra handoff packet · ho_20261230_abc123' }];
+  assert.equal(start('s1', packet).fromHandoffId, null); // the session the packet came from
+  assert.equal(start('s2', [{ role: 'user', content: 'list packets' }, ...packet]).fromHandoffId, null); // only quoted later
+  assert.equal(start('s2', packet, 'a1').fromHandoffId, null);
+  const started = start('s2', packet);
+  assert.equal(started.fromHandoffId, 'ho_20261230_abc123');
+  engine.record(started, { outcome: 'completed', usage: { input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: 30_000 } });
+  assert.equal(start('s2', packet).fromHandoffId, null); // once is enough to link the session
+
+  const ledger = fs.readFileSync(engine.ledgerPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+  const late = ledger.find((row) => row.handoffId !== null)!;
+  assert.deepEqual([late.sessionId, late.outcome, late.idleMs, late.idleTokens, late.idleExtraUsd], ['s1', 'blocked', 120 * MINUTE, 200_000, 1.56]);
+  assert.deepEqual(ledger.filter((row) => row.fromHandoffId === late.handoffId).map((row) => [row.sessionId, row.cacheCreationTokens]), [['s2', 30_000]]);
+});
+
 test('idle guard: metrics list sessions before and after they expire, also after a restart', () => {
   const first = idleHarness(BIG_BUDGET);
   first.answer(0, 200_000);

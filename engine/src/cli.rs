@@ -17,6 +17,7 @@ use crate::handoff::{
     validate_handoff_packet, HandoffCreateOptions, DEFAULT_HANDOFF_TOKEN_BUDGET,
 };
 use crate::handoff_store::HandoffStore;
+use crate::idle_handoff::new_session_command;
 use crate::proxy::{
     format_log_event, render_prometheus, start_proxy_server, ProxyLogEvent, ProxyLogger,
     ProxyOptions,
@@ -145,6 +146,8 @@ Options:
   --daily-tokens <n>    Override daily token cap
   --monthly-tokens <n>  Override monthly token cap
   --warn-ratio <0-1>    Warn threshold as a fraction of each cap (default 0.8)
+  --auto-handoff        When a session comes back after its prompt cache expired, pause its first
+                        request once and have a handoff packet ready, made without a model
   --quiet               Do not log requests
   -h, --help            Show this help\n"
         .to_string()
@@ -245,6 +248,8 @@ struct ProxyCmd {
     monthly_tokens: Option<String>,
     #[arg(long = "warn-ratio")]
     warn_ratio: Option<String>,
+    #[arg(long = "auto-handoff")]
+    auto_handoff: bool,
     #[arg(long)]
     quiet: bool,
     #[arg(short = 'h', long = "help")]
@@ -1013,6 +1018,10 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
     let mut overrides = Map::new();
     overrides.insert("proxy".to_string(), Value::Object(proxy_patch));
     overrides.insert("budgets".to_string(), Value::Object(budgets_patch));
+    if cmd.auto_handoff {
+        let guard = json!({"enabled": true, "autoHandoff": true});
+        overrides.insert("idleGuard".to_string(), guard);
+    }
     let overrides_value = Value::Object(overrides);
 
     let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), Some(&overrides_value))
@@ -1046,6 +1055,7 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
         now: Some(io.now.clone()),
         host: None,
         port: None,
+        claude_dir: Some(claude_config_dir(&io.env)),
     })
     .await;
 
@@ -1082,7 +1092,9 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
         format!(
             "  idle guard  prompt cache expired and {}+ extra → {}",
             fmt_usd(idle_guard.min_extra_usd),
-            if idle_guard.pause_on_expired {
+            if idle_guard.auto_handoff {
+                "pause once with a handoff packet ready"
+            } else if idle_guard.pause_on_expired {
                 "pause once"
             } else {
                 "warn"
@@ -1257,10 +1269,10 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
             ));
         }
         if !idle.sessions.is_empty() {
-            lines.push(
-                "    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>"
-                    .to_string(),
-            );
+            lines.push(format!(
+                "    → start a new session from a handoff packet instead, in the project folder: {}",
+                new_session_command("<id>", None)
+            ));
         }
     }
     lines.push(String::new());

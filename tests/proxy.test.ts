@@ -6,8 +6,11 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { defaultConfig, mergeConfig, type CtxraConfig } from '../src/core/config.js';
 import { FinOpsEngine } from '../src/core/finops.js';
+import { HandoffStore } from '../src/core/handoff-store.js';
+import { draftIdleHandoff, newSessionCommand, typedRequestOf } from '../src/core/idle-handoff.js';
 import {
   extractSseUsage,
+  formatLogEvent,
   renderPrometheus,
   startProxyServer,
   type ProxyLogEvent,
@@ -397,7 +400,7 @@ test('loop guard: the same request blocks at the cap without hitting upstream', 
 /* -------------------------------- idle guard ------------------------------ */
 
 /** A proxy that starts with a ledger whose session last wrote 200,000 tokens to the 1-hour cache two hours ago. */
-async function startWithExpiredSession(idleGuard: Record<string, unknown>) {
+async function startWithExpiredSession(idleGuard: Record<string, unknown>, logs: Record<string, string> = {}) {
   const upstream = await fakeUpstream();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-proxy-idle-'));
   fs.mkdirSync(path.join(dataDir, '.ctxra'));
@@ -410,6 +413,10 @@ async function startWithExpiredSession(idleGuard: Record<string, unknown>) {
     cacheCreation1hTokens: 200_000,
   };
   fs.writeFileSync(path.join(dataDir, '.ctxra', 'usage.jsonl'), `${JSON.stringify(record)}\n`);
+  const claudeDir = path.join(dataDir, 'claude');
+  fs.mkdirSync(path.join(claudeDir, 'projects', 'p'), { recursive: true });
+  for (const [session, log] of Object.entries(logs)) fs.writeFileSync(path.join(claudeDir, 'projects', 'p', `${session}.jsonl`), log);
+  const events: string[] = [];
   const proxy = await startProxyServer({
     config: mergeConfig(defaultConfig(), {
       proxy: { host: '127.0.0.1', port: 0, upstreamUrl: upstream.url, timeoutMs: 5000 },
@@ -417,6 +424,8 @@ async function startWithExpiredSession(idleGuard: Record<string, unknown>) {
       idleGuard,
     }),
     cwd: dataDir,
+    claudeDir,
+    logger: (event) => events.push(formatLogEvent(event)),
   });
   servers.push(() => proxy.close());
   const send = (text: string): Promise<Response> =>
@@ -425,8 +434,13 @@ async function startWithExpiredSession(idleGuard: Record<string, unknown>) {
       headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 's1' },
       body: JSON.stringify({ ...messageBody(text + 'word'.repeat(210_000)), model: 'claude-opus-5-5' }),
     });
-  return { proxy, upstream, send };
+  const packets = (): Array<Record<string, any>> => new HandoffStore(path.join(dataDir, '.ctxra', 'handoffs.jsonl')).all();
+  const ledger = (): Array<Record<string, any>> =>
+    fs.readFileSync(path.join(dataDir, '.ctxra', 'usage.jsonl'), 'utf8').trim().split('\n').slice(1).map((line) => JSON.parse(line));
+  return { proxy, upstream, send, events, packets, ledger, dataDir };
 }
+
+const pausedMessage = async (response: Response): Promise<string> => ((await response.json()) as { error: { message: string } }).error.message;
 
 test('idle guard: warns in a header and forwards the request unchanged by default', async () => {
   const { upstream, send } = await startWithExpiredSession({});
@@ -456,6 +470,82 @@ test('idle guard: pauses once with a status agents do not retry, then lets the n
   const text = await (await fetch(`${proxy.url}/metrics?format=prometheus`)).text();
   assert.match(text, /ctxra_cache_expired_paused_total 1/);
   assert.match(text, /ctxra_cache_expired_warned_total 1/);
+});
+
+const SESSION_LOG = [
+  { type: 'user', cwd: '/work/shop', message: { role: 'user', content: `fix the login, key ${['sk', 'ant', 'api03', 'A1b2C3d4'.repeat(4)].join('-')}` } },
+  { type: 'assistant', message: { role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Login works, tests are left.' }] } },
+]
+  .map((row) => JSON.stringify(row))
+  .join('\n');
+
+test('auto handoff: has a packet ready when it pauses, and continuing keeps the session as it was', async () => {
+  const { upstream, send, packets, ledger, events, dataDir } = await startWithExpiredSession({ autoHandoff: true }, { s1: SESSION_LOG });
+  const paused = await send('hello again ');
+  assert.equal(paused.status, 403);
+  const message = await pausedMessage(paused);
+  const [packet, ...others] = packets();
+  assert.equal(others.length, 0);
+  assert.ok(message.includes(`claude "$(ctxra handoff show ${packet!.id} --data-dir '${path.join(dataDir, '.ctxra')}')"`), message);
+  assert.match(events[0]!, /new session instead: claude "\$\(ctxra handoff show ho_/);
+  assert.equal(upstream.hits.length, 0); // no model was called for the packet
+  assert.match(JSON.stringify(packet), /"goal":"fix the login.*last request: hello again .*Login works, tests are left/);
+  assert.doesNotMatch(JSON.stringify(packet), /A1b2C3d4/);
+
+  // Cancelled: the user sends again. The request passes unchanged and no second packet is drafted.
+  assert.equal((await send('yes, continue ')).status, 200);
+  assert.equal(JSON.parse(upstream.hits[0]!.body).messages[0].content, `yes, continue ${'word'.repeat(210_000)}`);
+  assert.equal(packets().length, 1);
+  assert.deepEqual(ledger().map((row) => [row.outcome, row.handoffId]), [['blocked', packet!.id], ['completed', packet!.id]]);
+});
+
+test('auto handoff: still pauses, with the command to run by hand, when there is no log or no usable one', async () => {
+  for (const logs of [{}, { s1: 'not json' }] as Array<Record<string, string>>) {
+    const { send, packets } = await startWithExpiredSession({ autoHandoff: true }, logs);
+    const paused = await send('hello again ');
+    assert.equal(paused.status, 403);
+    assert.match(await pausedMessage(paused), /claude "\$\(ctxra handoff auto --session s1\)"/);
+    assert.equal(packets().length, 0);
+    assert.equal((await send('continue ')).status, 200);
+  }
+});
+
+test('auto handoff: a packet that cannot be saved does not break the request', async () => {
+  const { send, events, dataDir } = await startWithExpiredSession({ autoHandoff: true }, { s1: SESSION_LOG });
+  fs.mkdirSync(path.join(dataDir, '.ctxra', 'handoffs.jsonl')); // a folder where the file should be
+  assert.match(await pausedMessage(await send('hello again ')), /ctxra handoff auto --session s1/);
+  assert.match(events.join('\n'), /no handoff packet: /);
+  assert.equal((await send('continue ')).status, 200);
+});
+
+test('auto handoff: off by default, and off with the guard', async () => {
+  for (const idleGuard of [{}, { pauseOnExpired: true }, { enabled: false, autoHandoff: true }]) {
+    const { send, packets, events } = await startWithExpiredSession(idleGuard, { s1: SESSION_LOG });
+    assert.equal((await send('hello again ')).status, 'pauseOnExpired' in idleGuard ? 403 : 200);
+    assert.equal(packets().length, 0);
+    assert.equal(events.some((event) => event.includes('ctxra handoff auto --session s1')), !('enabled' in idleGuard));
+  }
+});
+
+test('typedRequestOf: takes what the user typed, not the blocks Claude Code adds', () => {
+  const of = (content: unknown, role = 'user') => typedRequestOf({ messages: [{ role: 'user', content: 'older' }, { role, content }] });
+  assert.equal(of('add tests'), 'add tests');
+  assert.equal(of([{ type: 'text', text: '<system-reminder>x</system-reminder>' }, { type: 'text', text: ' add tests ' }]), 'add tests');
+  assert.equal(of([{ type: 'tool_result', tool_use_id: 't', content: 'output' }]), '');
+  assert.equal(of('add tests', 'assistant'), '');
+  for (const body of [null, {}, { messages: 'x' }, { messages: [] }]) assert.equal(typedRequestOf(body), '');
+});
+
+test('newSessionCommand: quotes the data folder', () => {
+  assert.equal(newSessionCommand('s1'), 'claude "$(ctxra handoff auto --session s1)"');
+  assert.equal(newSessionCommand('s1', { id: 'ho_1', dataDir: "/it's here" }), `claude "$(ctxra handoff show ho_1 --data-dir '/it'\\''s here')"`);
+});
+
+test('draftIdleHandoff: an id from a header never becomes a path or the newest session', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxra-idle-id-'));
+  const store = new HandoffStore(path.join(dir, 'handoffs.jsonl'));
+  fs.writeFileSync(path.join(dir, 'x.jsonl'), SESSION_LOG);
+  for (const id of ['x.jsonl', '../x', 'latest', '']) assert.equal(draftIdleHandoff(id, '', dir, store, Date.now()), null);
 });
 
 /* -------------------------------- secret guard ---------------------------- */
