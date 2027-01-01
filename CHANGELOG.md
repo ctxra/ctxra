@@ -2,7 +2,7 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
-## Unreleased
+## v0.1.5 (2027-01-02)
 
 ### Added
 
@@ -20,6 +20,8 @@ Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, 
 ### Documentation
 
 - Why two runs of `ctxra audit` can show slightly different totals: the 30-day window moves with the clock. Responses are not counted twice.
+- The README says that Ctxra is not affiliated with Anthropic or OpenAI.
+- Design drafts, not implemented: adapters for Codex and Cursor, and the secret layer as its own crate. See [`docs/roadmap-next.md`](docs/roadmap-next.md).
 
 ## v0.1.4 (2026-12-31)
 
