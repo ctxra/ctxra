@@ -302,6 +302,8 @@ Details and rationale: [`docs/open-core-boundary.md`](docs/open-core-boundary.md
 - **v0.3** — per-project attribution, CSV/JSON export, cost dashboards.
 - **Cloud** — team sync, RBAC, and audit trail on top of the same interfaces.
 
+Design drafts for more agents and a separate secret-masking crate: [`docs/roadmap-next.md`](docs/roadmap-next.md).
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE). "Ctxra" and the paid cloud features are governed separately; the core in this repository stays open.
