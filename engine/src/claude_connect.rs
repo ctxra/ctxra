@@ -4,14 +4,17 @@ use crate::util::iso_string;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 type Settings = Map<String, Value>;
 
 /// Marks the hook as ours: it is part of the message the hook shows.
 const UNDO: &str = "ctxra disconnect claude";
 const BASE_URL: &str = "ANTHROPIC_BASE_URL";
+const ANTHROPIC: &str = "https://api.anthropic.com";
 const HOOK: &str = "UserPromptSubmit";
 const OTHER_PROVIDERS: [&str; 3] = [
     "CLAUDE_CODE_USE_BEDROCK",
@@ -27,6 +30,31 @@ pub fn local_proxy_url(host: &str, port: u16) -> Option<String> {
         "localhost" => Some(format!("http://localhost:{port}")),
         _ => None,
     }
+}
+
+/// Whether the Ctxra proxy answers at `url`. Waits up to two seconds for one that is just starting.
+pub fn proxy_answers(url: &str) -> bool {
+    let address = url.trim_start_matches("http://");
+    let ask = || -> io::Result<String> {
+        let to = address.to_socket_addrs()?.find(|a| a.is_ipv4());
+        let to = to.ok_or(ErrorKind::AddrNotAvailable)?;
+        let second = Duration::from_secs(1);
+        let mut stream = TcpStream::connect_timeout(&to, second)?;
+        stream.set_read_timeout(Some(second))?;
+        write!(
+            stream,
+            "GET /health HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n"
+        )?;
+        let mut answer = String::new();
+        stream.take(65_536).read_to_string(&mut answer)?;
+        Ok(answer)
+    };
+    (0..5).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        ask().is_ok_and(|a| a.starts_with("HTTP/1.1 200") && a.contains("\"ctxra\""))
+    })
 }
 
 /// Without this check Claude Code waits for minutes without a word when the proxy is off. Plain
@@ -91,7 +119,8 @@ fn connected_url(settings: &Settings) -> Option<String> {
 fn without_ctxra(settings: &Settings, url: &str) -> Settings {
     let mut left = settings.clone();
     let mut env = object(settings, "env");
-    if env.get(BASE_URL).and_then(Value::as_str) == Some(url) {
+    // ANTHROPIC is there when an earlier disconnect was stopped halfway.
+    if [Some(url), Some(ANTHROPIC)].contains(&env.get(BASE_URL).and_then(Value::as_str)) {
         env.shift_remove(BASE_URL);
     }
     let mut groups = hook_groups(settings);
@@ -243,6 +272,24 @@ pub struct Disconnected {
     pub result: Undo,
     /// The backup that was kept because the file is not the original one.
     pub backup: Option<PathBuf>,
+}
+
+/// Sends open sessions back to Anthropic; call it a few seconds before [`disconnect_claude`]. A
+/// running Claude Code applies a changed address, but keeps one that was removed until it restarts.
+/// The hook stays, so a disconnect that is stopped in between can be run again. False when there
+/// was nothing to change.
+pub fn release_sessions(config_dir: &Path) -> Result<bool, String> {
+    let file = config_dir.join("settings.json");
+    let mut settings = read_settings(&file)?.unwrap_or_default();
+    let mut env = object(&settings, "env");
+    let url = connected_url(&settings);
+    if url.is_none() || env.get(BASE_URL).and_then(Value::as_str) != url.as_deref() {
+        return Ok(false);
+    }
+    env.insert(BASE_URL.to_string(), json!(ANTHROPIC));
+    settings.insert("env".to_string(), Value::Object(env));
+    replace_file(&file, to_text(&settings).as_bytes()).map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Undoes [`connect_claude`].

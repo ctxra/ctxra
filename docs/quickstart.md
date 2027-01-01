@@ -29,7 +29,7 @@ ctxra proxy
 ```
 
 ```
-ctxra proxy v0.1.5
+ctxra proxy v0.1.6
   listening   http://127.0.0.1:8787
   upstream    https://api.anthropic.com
   ledger      /repo/.ctxra/usage.jsonl
@@ -61,7 +61,9 @@ Auth headers pass through untouched — Ctxra never stores your key.
 - It changes nothing when the file is not valid JSON, when another address or provider is set, or when hooks are turned off.
 - It warns you when your last 30 days were above the caps, because the proxy stops requests above a cap.
 
-`ctxra disconnect claude` puts the original file back byte for byte. If you changed the settings in the meantime, it removes only the address and the hook.
+Sessions that are already open use the proxy from then on too, so `connect` refuses while the proxy is off.
+
+Run `ctxra disconnect claude` before you stop the proxy. It first sends open sessions back to Anthropic, then puts the original file back byte for byte. This takes about ten seconds. If you changed the settings in the meantime, it removes only the address and the hook.
 
 Good to know:
 

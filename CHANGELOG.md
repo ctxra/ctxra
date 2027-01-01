@@ -2,6 +2,15 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
+## v0.1.6 (2027-01-02)
+
+### Fixed
+
+Rust engine only, which is what the installer ships:
+
+- `ctxra connect claude` changes nothing when the proxy does not answer. Claude Code applies a new address to sessions that are already open, so connecting without a proxy cut all of them off.
+- `ctxra disconnect claude` also frees sessions that are open. Claude Code keeps an address that was removed from its settings until it restarts, so those sessions kept calling a proxy that was off. Ctxra now writes the Anthropic address first, waits, and then restores the file, which takes about ten seconds. If it is stopped in between, run it again.
+
 ## v0.1.5 (2027-01-02)
 
 ### Added
