@@ -4,7 +4,9 @@ use crate::claude_audit::{
     audit_claude_logs, claude_config_dir, detect_claude, suggest_caps, BaseUrlState, Caps,
     ClaudeInstall, LogAudit, AUDIT_DAYS,
 };
-use crate::claude_connect::{connect_claude, disconnect_claude, local_proxy_url, Undo};
+use crate::claude_connect::{
+    connect_claude, disconnect_claude, local_proxy_url, proxy_answers, release_sessions, Undo,
+};
 use crate::claude_log::{find_claude_log, fit_session_draft, read_claude_log};
 use crate::config::SecretGuardMode;
 use crate::config::{
@@ -38,6 +40,10 @@ pub struct CliIo {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub stdout: Arc<dyn Fn(&str) + Send + Sync>,
     pub stderr: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Whether the proxy answers at an address.
+    pub proxy_answers: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// How long open Claude Code sessions get to read changed settings.
+    pub settle: Duration,
 }
 
 impl CliIo {
@@ -58,6 +64,8 @@ impl CliIo {
                 let _ = err.write_all(text.as_bytes());
                 let _ = err.flush();
             }),
+            proxy_answers: Arc::new(proxy_answers),
+            settle: Duration::from_secs(5),
         }
     }
 
@@ -855,6 +863,11 @@ fn cmd_connect(args: &[String], io: &CliIo) -> i32 {
         io.err("Nothing was changed. proxy.host is not an address of this computer (127.0.0.1 or localhost).\n");
         return 1;
     };
+    // Open sessions switch to the new address at once, so it has to work already.
+    if !(io.proxy_answers)(&url) {
+        io.err(&format!("Nothing was changed. The Ctxra proxy does not answer at {url}. Start it first, in another terminal: ctxra proxy\n"));
+        return 1;
+    }
     let config_dir = claude_config_dir(&io.env);
     let now = (io.now)();
     let mut lines = cap_warning(config, &audit_claude_logs(config, &config_dir, now));
@@ -885,8 +898,8 @@ fn cmd_connect(args: &[String], io: &CliIo) -> i32 {
         String::new(),
         "Claude Code turns Remote Control off while it uses another address.".to_string(),
         String::new(),
-        "Next: ctxra proxy (keep it running), then start a new Claude Code session".to_string(),
-        "Undo: ctxra disconnect claude".to_string(),
+        "Keep the proxy running: Claude Code sessions that are open now use it too.".to_string(),
+        "Undo, before you stop the proxy: ctxra disconnect claude".to_string(),
         String::new(),
     ]);
     io.out(&lines.join("\n"));
@@ -914,13 +927,32 @@ fn cmd_disconnect(args: &[String], io: &CliIo) -> i32 {
         io.err(DISCONNECT_USAGE);
         return 1;
     }
-    let done = match disconnect_claude(&claude_config_dir(&io.env)) {
-        Ok(done) => done,
+    let config_dir = claude_config_dir(&io.env);
+    let released = match release_sessions(&config_dir) {
+        Ok(released) => released,
         Err(reason) => {
             io.err(&format!("Nothing was changed. {reason}\n"));
             return 1;
         }
     };
+    if released {
+        io.out(
+            "Sending open Claude Code sessions back to Anthropic. This takes about ten seconds.\n",
+        );
+        std::thread::sleep(io.settle);
+    }
+    let done = match disconnect_claude(&config_dir) {
+        Ok(done) => done,
+        Err(reason) => {
+            io.err(&format!(
+                "Not finished. {reason} Then run this again: ctxra disconnect claude\n"
+            ));
+            return 1;
+        }
+    };
+    if released {
+        std::thread::sleep(io.settle); // open sessions run the hook until they read the file again
+    }
     let file = done.file.display();
     io.out(&match done.result {
         Undo::NotConnected => {
@@ -936,7 +968,7 @@ fn cmd_disconnect(args: &[String], io: &CliIo) -> i32 {
         ));
     }
     if done.result != Undo::NotConnected {
-        io.out("Restart open Claude Code sessions.\n");
+        io.out("Open Claude Code sessions no longer need the proxy. Restart one if it still shows a connection error.\n");
     }
     0
 }
@@ -2042,6 +2074,8 @@ mod tests {
             now: Arc::new(move || now),
             stdout: Arc::new(move |text| out_c.lock().unwrap().push_str(text)),
             stderr: Arc::new(move |text| err_c.lock().unwrap().push_str(text)),
+            proxy_answers: Arc::new(|_| true),
+            settle: Duration::ZERO,
         };
         (io, out, err)
     }
@@ -2767,7 +2801,7 @@ Next: ctxra connect claude
         let mode = std::fs::metadata(&file).unwrap().permissions();
         let (code, out, _) = cli(&dir, &["connect", "claude"]).await;
         assert_eq!(code, 0);
-        assert!(out.contains("Undo: ctxra disconnect claude"), "{out}");
+        assert!(out.contains("proxy: ctxra disconnect claude"), "{out}");
         assert!(!out.contains("Warning"), "{out}");
         let connected = read(&file);
         let settings: Value = serde_json::from_str(&connected).unwrap();
@@ -2791,6 +2825,57 @@ Next: ctxra connect claude
         let (code, out, _) = cli(&dir, &["disconnect", "claude"]).await;
         assert!(code == 0 && out.contains("not connected to Ctxra"), "{out}");
         assert_eq!(read(&file), original);
+    }
+
+    #[tokio::test]
+    async fn connect_changes_nothing_while_the_proxy_is_off() {
+        let (dir, file) = claude_home(Some("{}"));
+        let (mut io, _, err) = io_for(&dir, 0);
+        io.proxy_answers = Arc::new(|url| url != "http://127.0.0.1:8787");
+        let args = ["connect", "claude"].map(String::from);
+        assert_eq!(run_cli(&args, &io).await, 1);
+        let err = err.lock().unwrap().clone();
+        assert!(err.starts_with("Nothing was changed. "), "{err}");
+        assert!(err.contains("Start it first"), "{err}");
+        assert_eq!((read(&file).as_str(), file_count(&file)), ("{}", 1));
+    }
+
+    #[test]
+    fn proxy_answers_only_for_a_ctxra_proxy() {
+        use std::io::{Read, Write};
+        for (service, expected) in [("ctxra", true), ("other", false)] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for client in server.incoming() {
+                    let mut client = client.unwrap();
+                    let _ = client.read(&mut [0; 1024]);
+                    let body = format!("{{\"service\":\"{service}\"}}");
+                    let _ = write!(client, "HTTP/1.1 200 OK\r\n\r\n{body}");
+                }
+            });
+            assert_eq!(proxy_answers(&url), expected, "{service}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_can_be_run_again_after_it_was_stopped_halfway() {
+        for original in [Some(r#"{"model": "opus"}"#), None] {
+            let (dir, file) = claude_home(original);
+            cli(&dir, &["connect", "claude"]).await;
+            assert!(release_sessions(&dir.join(".claude")).unwrap());
+            let halfway: Value = serde_json::from_str(&read(&file)).unwrap();
+            assert_eq!(
+                halfway["env"]["ANTHROPIC_BASE_URL"],
+                "https://api.anthropic.com"
+            );
+            let (code, _, err) = cli(&dir, &["connect", "claude"]).await;
+            assert!(code == 1 && err.contains("Run this first"), "{err}");
+
+            let (_, out, _) = cli(&dir, &["disconnect", "claude"]).await;
+            assert!(out.contains("is back to what it was"), "{out}");
+            assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), original);
+        }
     }
 
     #[tokio::test]

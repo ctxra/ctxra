@@ -52,7 +52,7 @@ macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the 
 ```bash
 ctxra init                                            # caps and prices, and what your last 30 days cost
 ctxra proxy &                                         # listens on 127.0.0.1:8787
-ctxra connect claude                                  # once; undo with: ctxra disconnect claude
+ctxra connect claude                                  # once, also for open sessions; undo before you stop the proxy: ctxra disconnect claude
 claude                                                # work as usual, then: ctxra metrics
 ```
 
