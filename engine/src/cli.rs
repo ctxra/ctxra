@@ -20,6 +20,7 @@ use crate::handoff::{
 };
 use crate::handoff_store::HandoffStore;
 use crate::idle_handoff::new_session_command;
+use crate::paint::{Paint, Tone};
 use crate::proxy::{
     format_log_event, render_prometheus, start_proxy_server, ProxyLogEvent, ProxyLogger,
     ProxyOptions,
@@ -29,6 +30,7 @@ use crate::util::{fmt_pct, fmt_tokens, fmt_usd, group_thousands, now_ms};
 use clap::Parser;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,13 +46,16 @@ pub struct CliIo {
     pub proxy_answers: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// How long open Claude Code sessions get to read changed settings.
     pub settle: Duration,
+    pub paint: Paint,
 }
 
 impl CliIo {
     pub fn from_env() -> Self {
+        let env = std::env::vars().collect();
         CliIo {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            env: std::env::vars().collect(),
+            paint: Paint::for_output(std::io::stdout().is_terminal(), &env),
+            env,
             now: Arc::new(now_ms),
             stdout: Arc::new(|text| {
                 use std::io::Write;
@@ -580,7 +585,7 @@ fn cmd_init(args: &[String], io: &CliIo) -> i32 {
     let (claude, logs) = run_audit(&loaded.config, io);
     io.out(&format!(
         "\n{}",
-        format_audit(&loaded.config, &claude, &logs)
+        format_audit(&loaded.config, &claude, &logs, io.paint)
     ));
     0
 }
@@ -609,14 +614,15 @@ fn format_caps(caps: &Caps) -> String {
 }
 
 /// Empty when the last 30 days fit the caps.
-fn cap_warning(config: &CtxraConfig, logs: &LogAudit) -> Vec<String> {
+fn cap_warning(config: &CtxraConfig, logs: &LogAudit, paint: Paint) -> Vec<String> {
     let caps = Caps::of(config);
     let Some(suggested) = suggest_caps(&caps, logs) else {
         return Vec::new();
     };
+    let title = "Warning: the proxy stops requests above a cap";
     let mut lines = vec![
-        "Warning: the proxy stops requests above a cap".to_string(),
-        format!("  Your caps        {}", format_caps(&caps)),
+        paint.tone(Tone::Warn, title),
+        format!("{}{}", paint.label("Your caps", 17), format_caps(&caps)),
     ];
     if logs.days_over_cap > 0 {
         lines.push(format!(
@@ -633,8 +639,15 @@ fn cap_warning(config: &CtxraConfig, logs: &LogAudit) -> Vec<String> {
         ));
     }
     lines.extend([
-        format!("  Suggested caps   {}", format_caps(&suggested)),
-        "  To use them: ctxra audit --apply-caps".to_string(),
+        format!(
+            "{}{}",
+            paint.label("Suggested caps", 17),
+            format_caps(&suggested)
+        ),
+        format!(
+            "  To use them: {}",
+            paint.command("ctxra audit --apply-caps")
+        ),
         String::new(),
     ]);
     lines
@@ -690,7 +703,12 @@ fn apply_caps(loaded: &LoadedConfig, logs: &LogAudit, io: &CliIo) -> i32 {
     0
 }
 
-fn format_audit(config: &CtxraConfig, claude: &ClaudeInstall, logs: &LogAudit) -> String {
+fn format_audit(
+    config: &CtxraConfig,
+    claude: &ClaudeInstall,
+    logs: &LogAudit,
+    paint: Paint,
+) -> String {
     let count = |n: usize| group_thousands(n as i64);
     let name = if claude.found {
         let version = claude.version.as_deref().unwrap_or("(unknown version)");
@@ -704,7 +722,10 @@ fn format_audit(config: &CtxraConfig, claude: &ClaudeInstall, logs: &LogAudit) -
         BaseUrlState::Other => "ANTHROPIC_BASE_URL already points to another address",
         BaseUrlState::Unreadable => "settings.json could not be read",
     };
-    let mut lines = vec![format!("{name} · {base_url}"), String::new()];
+    let mut lines = vec![
+        format!("{} · {}", paint.bold(&name), paint.dim(base_url)),
+        String::new(),
+    ];
     if logs.responses == 0 {
         lines.push(format!("No Claude Code sessions from the last {AUDIT_DAYS} days on this computer, so there is nothing to sum up yet."));
     } else {
@@ -713,28 +734,56 @@ fn format_audit(config: &CtxraConfig, claude: &ClaudeInstall, logs: &LogAudit) -
         } else {
             0.0
         };
-        lines.extend([
-            format!("Your last {AUDIT_DAYS} days ({} session logs, read on this computer only)", count(logs.log_files)),
-            format!("  Sessions / responses       {} / {}", count(logs.sessions), count(logs.responses)),
-            format!("  Cost at API list prices    {}", fmt_usd(logs.cost_usd)),
-            format!("  Prompt-cache hit rate      {}", fmt_pct(logs.cache_hit_ratio)),
+        let row = |label: &str, ratio: f64, tone: Tone, rest: &str| {
             format!(
-                "  Cache rebuilt after 60+ idle minutes  {} extra ({}, {} times)",
-                fmt_usd(logs.idle_extra_usd),
-                fmt_pct(share),
-                count(logs.idle_rewrites)
+                "{}{} {:>6}{}",
+                paint.label(label, 15),
+                paint.bar(ratio, tone),
+                fmt_pct(ratio),
+                paint.dim(rest)
+            )
+        };
+        let idle = format!(
+            " of the cost · {} extra · {} times",
+            fmt_usd(logs.idle_extra_usd),
+            count(logs.idle_rewrites)
+        );
+        lines.extend([
+            format!(
+                "Your last {AUDIT_DAYS} days {}",
+                paint.dim(&format!(
+                    "({} session logs, read on this computer only)",
+                    count(logs.log_files)
+                ))
             ),
-            "An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.".to_string(),
+            String::new(),
+            format!(
+                "{}{} {}",
+                paint.label("Cost", 15),
+                paint.bold(&fmt_usd(logs.cost_usd)),
+                paint.dim("at API list prices")
+            ),
+            format!(
+                "{}{} {}",
+                paint.label("Sessions", 15),
+                count(logs.sessions),
+                paint.dim(&format!("· {} responses", count(logs.responses)))
+            ),
+            row("Cache hits", logs.cache_hit_ratio, Tone::Good, " of the prompt"),
+            row("Idle rebuilds", share, Tone::Warn, &idle),
+            String::new(),
+            paint.dim("Idle rebuilds: a session came back after 60+ minutes and its cache was written again."),
+            paint.dim("An estimate from API list prices, not your bill. A Pro or Max plan is billed differently."),
         ]);
     }
     let next = if claude.found && claude.base_url == BaseUrlState::Default {
-        "Next: ctxra connect claude"
+        "ctxra connect claude"
     } else {
-        "Next: ctxra proxy"
+        "ctxra proxy"
     };
     lines.push(String::new());
-    lines.extend(cap_warning(config, logs));
-    lines.extend([next, ""].map(String::from));
+    lines.extend(cap_warning(config, logs, paint));
+    lines.extend([format!("Next: {}", paint.command(next)), String::new()]);
     lines.join("\n")
 }
 
@@ -805,7 +854,7 @@ Options:
         return 0;
     }
     if !cmd.json {
-        io.out(&format_audit(&loaded.config, &claude, &logs));
+        io.out(&format_audit(&loaded.config, &claude, &logs, io.paint));
         return 0;
     }
     let mut report = json!({ "claude": claude, "days": AUDIT_DAYS });
@@ -870,7 +919,11 @@ fn cmd_connect(args: &[String], io: &CliIo) -> i32 {
     }
     let config_dir = claude_config_dir(&io.env);
     let now = (io.now)();
-    let mut lines = cap_warning(config, &audit_claude_logs(config, &config_dir, now));
+    let mut lines = cap_warning(
+        config,
+        &audit_claude_logs(config, &config_dir, now),
+        io.paint,
+    );
     let connected = match connect_claude(&config_dir, &url, &io.env, now) {
         Ok(connected) => connected,
         Err(reason) => {
@@ -1185,105 +1238,163 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
 
 const MAX_SESSIONS_SHOWN: usize = 5;
 
-pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str) -> String {
+/// A used share of a cap, in the color of the verdict it leads to.
+fn cap_tone(ratio: f64, warn_ratio: f64) -> Tone {
+    if ratio > 1.0 {
+        Tone::Bad
+    } else if ratio >= warn_ratio {
+        Tone::Warn
+    } else {
+        Tone::Good
+    }
+}
+
+pub fn format_metrics_report(
+    snap: &FinOpsSnapshot,
+    source: &str,
+    endpoint: &str,
+    paint: Paint,
+) -> String {
+    const LABEL: usize = 14;
     let mut lines: Vec<String> = Vec::new();
     let usage = &snap.budget.usage;
     let caps = &snap.budget.caps;
+    let ratios = &snap.budget.ratios;
+    let row = |label: &str, value: String| format!("{}{}", paint.label(label, LABEL), value);
 
-    lines.push(if source == "proxy" {
-        format!("Ctxra metrics · live proxy {}", endpoint)
+    let from = if source == "proxy" {
+        format!("live proxy {endpoint}")
     } else {
+        format!("local ledger (proxy not reachable at {endpoint})")
+    };
+    lines.extend([
+        format!("{} · {}", paint.bold("Ctxra metrics"), paint.dim(&from)),
+        String::new(),
+    ]);
+    lines.push(row("Spend (est.)", paint.bold(&fmt_usd(snap.cost_usd))));
+    let requests = &snap.request_stats;
+    lines.push(row(
+        "Requests",
         format!(
-            "Ctxra metrics · local ledger (proxy not reachable at {})",
-            endpoint
-        )
-    });
-    lines.push(String::new());
-    lines.push(format!(
-        "  Requests      {} total · {} completed · {} blocked · {} warned · {} errors",
-        snap.request_stats.total,
-        snap.request_stats.completed,
-        snap.request_stats.blocked,
-        snap.request_stats.warned,
-        snap.request_stats.errors
+            "{} total · {} completed · {} blocked · {} warned · {} errors",
+            requests.total, requests.completed, requests.blocked, requests.warned, requests.errors
+        ),
     ));
-    lines.push(format!(
-        "  Tokens        {} (input {} · output {} · cache read {} · cache write {})",
-        fmt_tokens(snap.tokens.total),
-        fmt_tokens(snap.tokens.input),
-        fmt_tokens(snap.tokens.output),
-        fmt_tokens(snap.tokens.cache_read),
-        fmt_tokens(snap.tokens.cache_creation)
+    lines.push(row(
+        "Tokens",
+        format!(
+            "{} {}",
+            fmt_tokens(snap.tokens.total),
+            paint.dim(&format!(
+                "(input {} · output {} · cache read {} · cache write {})",
+                fmt_tokens(snap.tokens.input),
+                fmt_tokens(snap.tokens.output),
+                fmt_tokens(snap.tokens.cache_read),
+                fmt_tokens(snap.tokens.cache_creation)
+            ))
+        ),
     ));
-    lines.push(format!("  Spend (est.)  {}", fmt_usd(snap.cost_usd)));
     lines.push(String::new());
 
-    let status = match snap.budget.action {
-        crate::finops::Action::Allow => "allow",
-        crate::finops::Action::Warn => "warn — approaching a cap",
-        crate::finops::Action::Block => "block — cap reached",
+    let (tone, status) = match snap.budget.action {
+        crate::finops::Action::Allow => (Tone::Good, "allow"),
+        crate::finops::Action::Warn => (Tone::Warn, "warn — approaching a cap"),
+        crate::finops::Action::Block => (Tone::Bad, "block — cap reached"),
     };
-    lines.push(format!("  Budget        {}", status));
-    lines.push(format!(
-        "    day   {}   {} / {} ({}) · {} / {} tok ({})",
-        usage.day_key,
+    lines.push(row("Budget", paint.tone(tone, status)));
+    let mut cap = |label: &str, ratio: f64, used: String, limit: String| {
+        lines.push(format!(
+            "    {}{} {:>6}  {} {}",
+            paint.dim(&format!("{label:<12}")),
+            paint.bar(ratio, cap_tone(ratio, caps.warn_ratio)),
+            fmt_pct(ratio),
+            used,
+            paint.dim(&format!("/ {limit}"))
+        ));
+    };
+    let tokens = |n: f64| format!("{} tok", fmt_tokens(n));
+    cap(
+        &usage.day_key,
+        ratios.daily_usd,
         fmt_usd(usage.day_cost_usd),
         fmt_usd(caps.daily_usd),
-        fmt_pct(snap.budget.ratios.daily_usd),
+    );
+    cap(
+        "",
+        ratios.daily_tokens,
         fmt_tokens(usage.day_tokens),
-        fmt_tokens(caps.daily_tokens),
-        fmt_pct(snap.budget.ratios.daily_tokens)
-    ));
-    lines.push(format!(
-        "    month {}   {} / {} ({}) · {} / {} tok ({})",
-        usage.month_key,
+        tokens(caps.daily_tokens),
+    );
+    cap(
+        &usage.month_key,
+        ratios.monthly_usd,
         fmt_usd(usage.month_cost_usd),
         fmt_usd(caps.monthly_usd),
-        fmt_pct(snap.budget.ratios.monthly_usd),
+    );
+    cap(
+        "",
+        ratios.monthly_tokens,
         fmt_tokens(usage.month_tokens),
-        fmt_tokens(caps.monthly_tokens),
-        fmt_pct(snap.budget.ratios.monthly_tokens)
-    ));
+        tokens(caps.monthly_tokens),
+    );
     for reason in &snap.budget.reasons {
-        lines.push(format!(
-            "    · {}: {}",
-            reason.action.as_str(),
-            reason.message
-        ));
+        let tone = match reason.action {
+            crate::finops::Action::Block => Tone::Bad,
+            _ => Tone::Warn,
+        };
+        let text = format!("· {}: {}", reason.action.as_str(), reason.message);
+        lines.push(format!("    {}", paint.tone(tone, &text)));
     }
     lines.push(String::new());
 
-    let mut cache_bits: Vec<String> = Vec::new();
     if let Some(hit) = snap.cache.hit_ratio {
-        cache_bits.push(format!(
-            "reported {} (read {} · write {})",
-            fmt_pct(hit),
-            fmt_tokens(snap.cache.read_tokens),
-            fmt_tokens(snap.cache.creation_tokens)
+        lines.push(row(
+            "Cache hits",
+            format!(
+                "{} {:>6}  {}",
+                paint.bar(hit, Tone::Good),
+                fmt_pct(hit),
+                paint.dim(&format!(
+                    "read {} · write {}",
+                    fmt_tokens(snap.cache.read_tokens),
+                    fmt_tokens(snap.cache.creation_tokens)
+                ))
+            ),
         ));
     }
-    cache_bits.push(format!(
-        "estimated {} from repeated prefixes",
-        fmt_pct(snap.cache.estimated_hit_ratio)
+    lines.push(row(
+        "Cache (est.)",
+        format!(
+            "{} from repeated prefixes",
+            fmt_pct(snap.cache.estimated_hit_ratio)
+        ),
     ));
-    lines.push(format!("  Cache         {}", cache_bits.join(" · ")));
-    lines.push(format!(
-        "  Duplication   {} prefix tokens resent in {} request(s) ({} of {} prefix tokens)",
-        fmt_tokens(snap.duplicate_context.duplicate_tokens),
-        snap.duplicate_context.repeated_requests,
-        fmt_pct(snap.duplicate_context.duplicate_ratio),
-        fmt_tokens(snap.duplicate_context.prefix_tokens)
+    lines.push(row(
+        "Duplication",
+        format!(
+            "{} prefix tokens resent in {} request(s) ({} of {} prefix tokens)",
+            fmt_tokens(snap.duplicate_context.duplicate_tokens),
+            snap.duplicate_context.repeated_requests,
+            fmt_pct(snap.duplicate_context.duplicate_ratio),
+            fmt_tokens(snap.duplicate_context.prefix_tokens)
+        ),
     ));
-    lines.push(format!(
-        "  Loop guard    {} detected · {} warned · {} blocked",
-        snap.loops.detected, snap.loops.warned, snap.loops.blocked
+    lines.push(row(
+        "Loop guard",
+        format!(
+            "{} detected · {} warned · {} blocked",
+            snap.loops.detected, snap.loops.warned, snap.loops.blocked
+        ),
     ));
     if let Some(idle) = &snap.idle {
-        lines.push(format!(
-            "  Idle cache    {} continued after expiry (about {} extra) · {} paused",
-            idle.warned,
-            fmt_usd(idle.extra_usd),
-            idle.paused
+        lines.push(row(
+            "Idle cache",
+            format!(
+                "{} continued after expiry (about {} extra) · {} paused",
+                idle.warned,
+                fmt_usd(idle.extra_usd),
+                idle.paused
+            ),
         ));
         for s in idle.sessions.iter().take(MAX_SESSIONS_SHOWN) {
             let (state, later) = if s.expires_in_minutes > 0 {
@@ -1295,7 +1406,7 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
             lines.push(format!(
                 "    {} {} · continuing {}costs about {} extra",
                 pad_end(&s.session_id, 36),
-                state,
+                paint.tone(Tone::Warn, &state),
                 later,
                 fmt_usd(s.extra_usd)
             ));
@@ -1303,12 +1414,20 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
         if !idle.sessions.is_empty() {
             lines.push(format!(
                 "    → start a new session from a handoff packet instead, in the project folder: {}",
-                new_session_command("<id>", None)
+                paint.command(&new_session_command("<id>", None))
             ));
         }
     }
     lines.push(String::new());
 
+    let used = |requests: u64, tokens: f64, cost: f64| {
+        format!(
+            "{:>5} req  {:>8} tok  {:>10}",
+            requests,
+            fmt_tokens(tokens),
+            fmt_usd(cost)
+        )
+    };
     let mut models: Vec<(&String, &crate::finops::ModelUsage)> = snap.by_model.iter().collect();
     models.sort_by(|a, b| {
         b.1.cost_usd
@@ -1316,14 +1435,12 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     if !models.is_empty() {
-        lines.push("  By model".to_string());
-        for (model, usage_by_model) in models {
+        lines.push(format!("  {}", paint.bold("By model")));
+        for (model, usage) in models {
             lines.push(format!(
-                "    {} {} req · {} tok · {}",
-                pad_end(model, 24),
-                usage_by_model.requests,
-                fmt_tokens(usage_by_model.tokens),
-                fmt_usd(usage_by_model.cost_usd)
+                "    {} {}",
+                pad_end(model, 36),
+                used(usage.requests, usage.tokens, usage.cost_usd)
             ));
         }
         lines.push(String::new());
@@ -1332,34 +1449,36 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
         snap.by_session.iter().collect();
     sessions.sort_by(|a, b| b.1.last_at.cmp(&a.1.last_at));
     if !sessions.is_empty() {
-        lines.push("  By session (latest first)".to_string());
+        lines.push(format!(
+            "  {} {}",
+            paint.bold("By session"),
+            paint.dim("(latest first)")
+        ));
         for (id, session) in sessions.iter().take(MAX_SESSIONS_SHOWN) {
+            let total = &session.total;
             lines.push(format!(
-                "    {} {} req · {} tok · {}",
+                "    {} {}",
                 pad_end(id, 36),
-                session.total.requests,
-                fmt_tokens(session.total.tokens),
-                fmt_usd(session.total.cost_usd)
+                used(total.requests, total.tokens, total.cost_usd)
             ));
             let subagents = session.agents.iter().filter(|(id, _)| *id != MAIN_AGENT);
             let costs: Vec<f64> = subagents.map(|(_, usage)| usage.cost_usd).collect();
             if !costs.is_empty() {
-                lines.push(format!(
-                    "      of which {} subagent(s): {}",
+                let text = format!(
+                    "of which {} subagent(s): {}",
                     costs.len(),
                     fmt_usd(costs.iter().sum())
-                ));
+                );
+                lines.push(format!("      {}", paint.dim(&text)));
             }
         }
         if sessions.len() > MAX_SESSIONS_SHOWN {
-            lines.push(format!(
-                "    … {} more with --json",
-                sessions.len() - MAX_SESSIONS_SHOWN
-            ));
+            let text = format!("… {} more with --json", sessions.len() - MAX_SESSIONS_SHOWN);
+            lines.push(format!("    {}", paint.dim(&text)));
         }
         lines.push(String::new());
     }
-    lines.push(format!("  Pricing       {}", snap.pricing.note));
+    lines.push(row("Pricing", paint.dim(&snap.pricing.note)));
     format!("{}\n", lines.join("\n"))
 }
 
@@ -1496,7 +1615,9 @@ async fn cmd_metrics(args: &[String], io: &CliIo) -> i32 {
         return 0;
     }
 
-    io.out(&format_metrics_report(&snapshot, source, &endpoint));
+    io.out(&format_metrics_report(
+        &snapshot, source, &endpoint, io.paint,
+    ));
     0
 }
 
@@ -2068,6 +2189,7 @@ mod tests {
         let out_c = out.clone();
         let err_c = err.clone();
         let io = CliIo {
+            paint: Paint::default(),
             cwd: cwd.to_path_buf(),
             // Never the real home folder: init and audit read the session logs in it.
             env: HashMap::from([("HOME".to_string(), cwd.display().to_string())]),
@@ -2184,6 +2306,42 @@ mod tests {
         assert!(out.contains("0 total"));
         assert!(out.contains("allow"));
         assert!(out.contains("Pricing"));
+    }
+
+    #[tokio::test]
+    async fn reports_say_the_same_with_and_without_colors() {
+        let dir = temp_dir("colors");
+        let record = |model: &str, cost: f64| {
+            json!({"ts": "2026-12-30T00:30:00.000Z", "model": model, "sessionId": "s1", "outcome": "completed",
+                "tokens": 1_900_000, "inputTokens": 1_900_000, "costUsd": cost})
+        };
+        std::fs::create_dir_all(dir.join(".ctxra")).unwrap();
+        let ledger = format!("{}\n{}\n", record("a", 8504.54), record("b", 1.0));
+        std::fs::write(dir.join(".ctxra/usage.jsonl"), ledger).unwrap();
+        let codes = regex::Regex::new("\x1b\\[[0-9]+m").unwrap();
+
+        for args in [
+            vec!["audit"],
+            vec!["metrics", "--url", "http://127.0.0.1:1"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            let run = |color: bool| {
+                let (mut io, out, _) = io_for(&dir, 1_798_592_400_000);
+                io.env
+                    .insert("CLAUDE_CONFIG_DIR".to_string(), CLAUDE_HOME.to_string());
+                io.paint = Paint { color };
+                let args = args.clone();
+                async move {
+                    assert_eq!(run_cli(&args, &io).await, 0);
+                    let text = out.lock().unwrap().clone();
+                    text
+                }
+            };
+            let (plain, colored) = (run(false).await, run(true).await);
+            assert!(!plain.contains('\x1b'), "{plain}");
+            assert_ne!(plain, colored);
+            assert_eq!(codes.replace_all(&colored, ""), plain);
+        }
     }
 
     #[tokio::test]
@@ -2593,10 +2751,13 @@ mod tests {
             "Claude Code 2.1.358 · not connected to Ctxra yet
 
 Your last 30 days (3 session logs, read on this computer only)
-  Sessions / responses       3 / 6
-  Cost at API list prices    $2.97
-  Prompt-cache hit rate      20.1%
-  Cache rebuilt after 60+ idle minutes  $2.04 extra (68.8%, 3 times)
+
+  Cost           $2.97 at API list prices
+  Sessions       3 · 6 responses
+  Cache hits     ████░░░░░░░░░░░░░░░░  20.1% of the prompt
+  Idle rebuilds  ██████████████░░░░░░  68.8% of the cost · $2.04 extra · 3 times
+
+Idle rebuilds: a session came back after 60+ minutes and its cache was written again.
 An estimate from API list prices, not your bill. A Pro or Max plan is billed differently.
 
 Next: ctxra connect claude
