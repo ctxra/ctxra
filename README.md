@@ -307,3 +307,5 @@ Design drafts for more agents and a separate secret-masking crate: [`docs/roadma
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE). "Ctxra" and the paid cloud features are governed separately; the core in this repository stays open.
+
+Not affiliated with Anthropic or OpenAI.
