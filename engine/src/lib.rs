@@ -13,6 +13,7 @@ pub mod finops;
 pub mod handoff;
 pub mod handoff_store;
 pub mod idle_handoff;
+pub mod image_tokens;
 pub mod proxy;
 pub mod request_guard;
 pub mod secret_guard;
