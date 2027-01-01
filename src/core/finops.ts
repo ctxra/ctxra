@@ -554,8 +554,13 @@ function ratioOf(used: number, cap: number): number {
   return used / cap;
 }
 
+/** USD amount (`$8,504.54`, or `$0.0412` below a dollar). */
+export function fmtUsd(value: number): string {
+  return value >= 1 ? `$${value.toFixed(2).replace(/\B(?=(\d{3})+\.)/g, ',')}` : `$${value.toFixed(4)}`;
+}
+
 function fmtAmount(isUsd: boolean, value: number): string {
-  if (isUsd) return `$${value >= 1 ? value.toFixed(2) : value.toFixed(4)}`;
+  if (isUsd) return fmtUsd(value);
   return `${Math.round(value).toLocaleString('en-US')} tok`;
 }
 

@@ -116,7 +116,11 @@ function recentLogs(dir: string, since: number): string[] {
     .sort();
 }
 
-/** Adds up the Claude Code session logs of the last 30 days. Calls no API. */
+/** Adds up the Claude Code session logs of the last 30 days. Calls no API.
+ *
+ * The window ends at `now` to the millisecond, so a later run can show a little less: every response
+ * that has become older than 30 days leaves the total. The same logs and the same `now` always give
+ * the same total, and a response that is in the logs many times is counted once. */
 export function auditClaudeLogs(config: CtxraConfig, configDir: string, now: number): LogAudit {
   const since = now - AUDIT_DAYS * DAY_MS;
   const files = recentLogs(path.join(configDir, 'projects'), since);

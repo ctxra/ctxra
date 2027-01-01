@@ -12,7 +12,7 @@ import {
   type CtxraConfig,
   type LoadedConfig,
 } from './core/config.js';
-import { FinOpsEngine, MAIN_AGENT, type FinOpsSnapshot } from './core/finops.js';
+import { FinOpsEngine, MAIN_AGENT, fmtUsd, type FinOpsSnapshot } from './core/finops.js';
 import {
   DEFAULT_HANDOFF_TOKEN_BUDGET,
   createHandoffPacket,
@@ -161,10 +161,6 @@ function fmtTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return String(Math.round(value));
-}
-
-function fmtUsd(value: number): string {
-  return `$${value >= 1 ? value.toFixed(2) : value.toFixed(4)}`;
 }
 
 function fmtPct(ratio: number): string {

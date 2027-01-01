@@ -130,11 +130,7 @@ fn group_thousands_f64(value: f64) -> String {
 /// `fmtAmount(isUsd, value)` from the FinOps engine's decision messages.
 pub fn fmt_amount(is_usd: bool, value: f64) -> String {
     if is_usd {
-        if value >= 1.0 {
-            format!("${:.2}", value)
-        } else {
-            format!("${:.4}", value)
-        }
+        fmt_usd(value)
     } else {
         format!("{} tok", group_thousands_f64(value))
     }
@@ -153,10 +149,15 @@ pub fn fmt_tokens(value: f64) -> String {
     }
 }
 
-/// USD amount for the CLI (`$25.00`, or `$0.0412` below a dollar).
+/// USD amount (`$8,504.54`, or `$0.0412` below a dollar).
 pub fn fmt_usd(value: f64) -> String {
     if value >= 1.0 {
-        format!("${:.2}", value)
+        let fixed = format!("{:.2}", value);
+        let (dollars, cents) = fixed.split_at(fixed.len() - 3);
+        match dollars.parse() {
+            Ok(dollars) => format!("${}{}", group_thousands(dollars), cents),
+            Err(_) => format!("${fixed}"), // infinite, or too big to group
+        }
     } else {
         format!("${:.4}", value)
     }
@@ -199,6 +200,11 @@ mod tests {
         assert_eq!(fmt_tokens(42.0), "42");
         assert_eq!(fmt_usd(25.0), "$25.00");
         assert_eq!(fmt_usd(0.5), "$0.5000");
+        assert_eq!(fmt_usd(999.99), "$999.99");
+        assert_eq!(fmt_usd(999.996), "$1,000.00");
+        assert_eq!(fmt_usd(8504.54), "$8,504.54");
+        assert_eq!(fmt_usd(1234567.891), "$1,234,567.89");
+        assert_eq!(fmt_amount(true, 8504.54), "$8,504.54");
         assert_eq!(fmt_pct(0.769), "76.9%");
         assert_eq!(fmt_pct(f64::INFINITY), "∞");
     }

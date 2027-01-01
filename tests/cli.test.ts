@@ -9,7 +9,9 @@ import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { runCli, type CliIO } from '../src/cli.js';
+import { auditClaudeLogs } from '../src/core/claude-audit.js';
 import { findClaudeLog } from '../src/core/claude-log.js';
+import { defaultConfig } from '../src/core/config.js';
 
 interface Captured {
   code: number;
@@ -405,6 +407,29 @@ test('audit --share: four anonymous lines, no path or session id', async () => {
   assert.doesNotMatch(out, /secret plan|private|"s1"|work-a|\.jsonl|\.claude/);
   assert.ok(!out.includes(CLAUDE_HOME) && !out.includes(dir));
   assert.match((await cli(dir, 'audit', '--help')).out, /--share/);
+});
+
+test('audit: a later run shows less only by the responses that left the 30-day window', async () => {
+  const now = Date.parse('2026-12-30T01:00:00.000Z');
+  const edge = now - 30 * 86_400_000;
+  const row = (id: string, at: number, output: number): string =>
+    JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(), sessionId: 's', message: { id, model: 'claude-opus-5-5', usage: { output_tokens: output } } });
+  const home = tempDir();
+  const project = path.join(home, 'projects', 'p');
+  fs.mkdirSync(project, { recursive: true });
+  // Every response is logged twice, and a resumed session has copied both with a later time.
+  const log = (shift: number): string =>
+    [row('old', edge + shift, 5_500), row('old', edge + shift, 5_500), row('new', now - 1000, 1), row('new', now - 1000 + shift, 425_227_000)].join('\n');
+  fs.writeFileSync(path.join(project, 'a.jsonl'), log(0));
+  fs.writeFileSync(path.join(project, 'b.jsonl'), log(500));
+
+  const at = (time: number) => auditClaudeLogs(defaultConfig(), home, time);
+  assert.deepEqual(at(now), at(now));
+  assert.deepEqual([at(now).responses, at(now).costUsd.toFixed(2)], [2, '8504.65']);
+  assert.deepEqual([at(now + 1).responses, at(now + 1).costUsd.toFixed(2)], [1, '8504.54']);
+
+  const { out } = await cliWithEnv(tempDir(), { CLAUDE_CONFIG_DIR: home }, 'audit', '--share');
+  assert.match(out, / · \$8,504\.65 at API list prices · /);
 });
 
 test('audit --share: says there is nothing to share without logs', async () => {
