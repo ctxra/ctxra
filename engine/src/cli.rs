@@ -2009,6 +2009,7 @@ pub fn default_config_for_cli() -> CtxraConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::{iso_string, parse_iso_ms};
 
     fn io_for(
         cwd: &Path,
@@ -2626,6 +2627,43 @@ Next: ctxra connect claude
         }
         let (_, help, _) = cli(&dir, &["audit", "--help"]).await;
         assert!(help.contains("--share"), "{help}");
+    }
+
+    #[tokio::test]
+    async fn audit_shows_less_later_only_by_responses_that_left_the_window() {
+        let now = parse_iso_ms("2026-12-30T01:00:00.000Z").unwrap();
+        let edge = now - 30 * 86_400_000;
+        let row = |id: &str, at: i64, output: u64| {
+            json!({"type": "assistant", "timestamp": iso_string(at), "sessionId": "s", "message": {
+                "id": id, "model": "claude-opus-5-5", "usage": {"output_tokens": output}}})
+            .to_string()
+        };
+        // Every response is logged twice, and a resumed session has copied both with a later time.
+        let log = |shift: i64| {
+            [
+                row("old", edge + shift, 5_500),
+                row("old", edge + shift, 5_500),
+                row("new", now - 1000, 1),
+                row("new", now - 1000 + shift, 425_227_000),
+            ]
+            .join("\n")
+        };
+        let home = temp_dir("audit-window");
+        let project = home.join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.jsonl"), log(0)).unwrap();
+        std::fs::write(project.join("b.jsonl"), log(500)).unwrap();
+
+        let at = |time: i64| audit_claude_logs(&default_config(), &home, time);
+        let shown = |time: i64| (at(time).responses, format!("{:.2}", at(time).cost_usd));
+        assert_eq!(at(now), at(now));
+        assert_eq!(shown(now), (2, "8504.65".to_string()));
+        assert_eq!(shown(now + 1), (1, "8504.54".to_string()));
+
+        let env = [("CLAUDE_CONFIG_DIR", home.to_str().unwrap())];
+        let dir = temp_dir("audit-window-share");
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit", "--share"]).await;
+        assert!(out.contains(" · $8,504.65 at API list prices · "), "{out}");
     }
 
     #[tokio::test]

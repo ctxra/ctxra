@@ -19,6 +19,8 @@ ctxra init
 
 It ends with four numbers from the Claude Code logs of the last 30 days: sessions and responses, cost at API list prices, prompt-cache hit rate, and what it cost to rebuild the cache after breaks of more than an hour. `ctxra audit` shows them again. The logs are read on your computer, no API is called, and your Claude Code settings are not changed. The cost is an estimate from API list prices, not your bill.
 
+Two runs can differ by a few cents or dollars. The window is the 30 days before the moment you run it, so new responses come in at one end and responses older than 30 days drop out at the other. A response is counted once, however many times it is in the logs.
+
 ## 2. Start the proxy
 
 ```bash

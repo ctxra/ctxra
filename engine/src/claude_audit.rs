@@ -236,6 +236,10 @@ fn collect_logs(dir: &Path, since: i64, found: &mut Vec<PathBuf>) {
 }
 
 /// Adds up the Claude Code session logs of the last 30 days.
+///
+/// The window ends at `now` to the millisecond, so a later run can show a little less: every
+/// response that has become older than 30 days leaves the total. The same logs and the same `now`
+/// always give the same total, and a response that is in the logs many times is counted once.
 pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> LogAudit {
     let since = now - AUDIT_DAYS * DAY_MS;
     let mut files = Vec::new();
