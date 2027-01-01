@@ -16,7 +16,7 @@ migration. Behaviour changes land in both engines, with matching tests, until th
 ```bash
 cd engine
 cargo build --release
-./target/release/ctxra --version   # 0.1.4
+./target/release/ctxra --version   # 0.1.5
 ```
 
 Requires a stable Rust toolchain (edition 2021) and a C compiler/linker for `ring`'s
@@ -53,7 +53,7 @@ claude "refactor the parser"     # metered, guarded, and blocked at the caps
 | `audit` | `--json`, `--share`, `--apply-caps`, `--config <path>` |
 | `connect claude` | `--config <path>` |
 | `disconnect claude` | |
-| `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--quiet` |
+| `proxy` | `--port`, `--host`, `--upstream`, `--data-dir`, `--config`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--auto-handoff`, `--quiet` |
 | `metrics` | `--url`, `--json`, `--prometheus`, `--timeout`, `--config`, `--data-dir` |
 | `handoff create` | `--file`, `--goal`, `--from`, `--to`, `--project`, `--limit`, `--format md\|json`, `--allow-over-budget`, `--no-redact`, `--data-dir`, `--config` |
 | `handoff auto` | `--session <latest\|id\|file.jsonl>`, and the options of `handoff create` except `--file` |
@@ -82,7 +82,7 @@ Response headers: `x-ctxra-action`, `x-ctxra-reasons`, `x-ctxra-est-input-tokens
 `x-ctxra-budget-action`; blocks add `retry-after` (`10` for loop blocks, `60` for caps), `x-should-retry: false` and
 return `429` with `error.type = "ctxra_blocked"` without ever calling upstream.
 A request that continues a session after its prompt cache expired gets `x-ctxra-cache-ttl-warn`; with
-`idleGuard.pauseOnExpired` it is stopped once with `403`, `error.type = "ctxra_paused"` and `x-should-retry: false`.
+`idleGuard.pauseOnExpired` or `autoHandoff` it is stopped once with `403`, `error.type = "ctxra_paused"` and `x-should-retry: false`.
 
 ## Layout
 
@@ -97,6 +97,7 @@ engine/
     finops.rs         loop guard, budget verdicts, cache/duplication metrics, JSONL ledger
     handoff.rs        handoff/v1 schema, create/validate, Markdown/JSON rendering
     handoff_store.rs  append-only handoffs.jsonl store
+    idle_handoff.rs   packet and command for a session that comes back after its cache expired
     request_guard.rs  credential check of every request (off / warn / block) and its audit log
     secret_guard.rs   11 regex credential families, redact/restore, deep JSON masking
     proxy.rs          axum router, metered forwarding, SSE metering, Prometheus

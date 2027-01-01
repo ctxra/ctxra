@@ -12,7 +12,7 @@ import {
   type CtxraConfig,
   type LoadedConfig,
 } from './core/config.js';
-import { FinOpsEngine, MAIN_AGENT, type FinOpsSnapshot } from './core/finops.js';
+import { FinOpsEngine, MAIN_AGENT, fmtUsd, type FinOpsSnapshot } from './core/finops.js';
 import {
   DEFAULT_HANDOFF_TOKEN_BUDGET,
   createHandoffPacket,
@@ -23,6 +23,7 @@ import {
   type HandoffPacket,
 } from './core/handoff.js';
 import { HandoffStore } from './core/handoff-store.js';
+import { newSessionCommand } from './core/idle-handoff.js';
 import { findClaudeLog, fitSessionDraft, readClaudeLog, type SessionDraft } from './core/claude-log.js';
 import { ConnectError, connectClaude, disconnectClaude, localProxyUrl } from './core/claude-connect.js';
 import { AUDIT_DAYS, auditClaudeLogs, claudeConfigDir, detectClaude, suggestCaps, type Caps, type ClaudeInstall, type LogAudit } from './core/claude-audit.js';
@@ -161,10 +162,6 @@ function fmtTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return String(Math.round(value));
-}
-
-function fmtUsd(value: number): string {
-  return `$${value >= 1 ? value.toFixed(2) : value.toFixed(4)}`;
 }
 
 function fmtPct(ratio: number): string {
@@ -480,6 +477,8 @@ Options:
   --daily-tokens <n>    Override daily token cap
   --monthly-tokens <n>  Override monthly token cap
   --warn-ratio <0-1>    Warn threshold as a fraction of each cap (default 0.8)
+  --auto-handoff        When a session comes back after its prompt cache expired, pause its first
+                        request once and have a handoff packet ready, made without a model
   --quiet               Do not log requests
   -h, --help            Show this help
 `;
@@ -496,6 +495,7 @@ Options:
       'daily-tokens': { type: 'string' },
       'monthly-tokens': { type: 'string' },
       'warn-ratio': { type: 'string' },
+      'auto-handoff': { type: 'boolean' },
       quiet: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -526,6 +526,7 @@ Options:
   if (monthlyTokens !== undefined) overrides.budgets!.monthlyTokens = monthlyTokens;
   const warnRatio = numOpt(parsed.values, 'warn-ratio', errors);
   if (warnRatio !== undefined) overrides.budgets!.warnRatio = warnRatio;
+  if (parsed.values['auto-handoff'] === true) overrides.idleGuard = { enabled: true, autoHandoff: true };
   if (errors.length > 0) {
     io.stderr(`${errors.join('\n')}\n\n${usage}`);
     return 1;
@@ -555,6 +556,7 @@ Options:
       dataDir: strOpt(parsed.values, 'data-dir'),
       logger,
       now: io.now,
+      claudeDir: claudeConfigDir(io.env),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -580,7 +582,7 @@ Options:
         ? `  loop guard  ${loop.repeatThreshold} repeats → warn · ${loop.blockThreshold} → block (window ${Math.round(loop.ttlMs / 60_000)}m)`
         : '  loop guard  disabled',
       config.idleGuard.enabled
-        ? `  idle guard  prompt cache expired and ${fmtUsd(config.idleGuard.minExtraUsd)}+ extra → ${config.idleGuard.pauseOnExpired ? 'pause once' : 'warn'}`
+        ? `  idle guard  prompt cache expired and ${fmtUsd(config.idleGuard.minExtraUsd)}+ extra → ${config.idleGuard.autoHandoff ? 'pause once with a handoff packet ready' : config.idleGuard.pauseOnExpired ? 'pause once' : 'warn'}`
         : '  idle guard  disabled',
       `  secrets     ${config.secretGuard.mode === 'off' ? 'not checked' : `${config.secretGuard.mode} when a request contains a credential`}`,
       '',
@@ -665,7 +667,7 @@ export function formatMetricsReport(
       const state = s.expiresInMinutes > 0 ? `cache expires in ${s.expiresInMinutes} min` : 'cache expired';
       lines.push(`    ${s.sessionId.padEnd(36)} ${state} · continuing ${s.expiresInMinutes > 0 ? 'later ' : ''}costs about ${fmtUsd(s.extraUsd)} extra`);
     }
-    if (snap.idle.sessions.length > 0) lines.push('    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>');
+    if (snap.idle.sessions.length > 0) lines.push(`    → start a new session from a handoff packet instead, in the project folder: ${newSessionCommand('<id>')}`);
   }
   lines.push('');
 

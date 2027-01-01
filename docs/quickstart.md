@@ -19,6 +19,8 @@ ctxra init
 
 It ends with four numbers from the Claude Code logs of the last 30 days: sessions and responses, cost at API list prices, prompt-cache hit rate, and what it cost to rebuild the cache after breaks of more than an hour. `ctxra audit` shows them again. The logs are read on your computer, no API is called, and your Claude Code settings are not changed. The cost is an estimate from API list prices, not your bill.
 
+Two runs can differ by a few cents or dollars. The window is the 30 days before the moment you run it, so new responses come in at one end and responses older than 30 days drop out at the other. A response is counted once, however many times it is in the logs.
+
 ## 2. Start the proxy
 
 ```bash
@@ -27,7 +29,7 @@ ctxra proxy
 ```
 
 ```
-ctxra proxy v0.1.4
+ctxra proxy v0.1.5
   listening   http://127.0.0.1:8787
   upstream    https://api.anthropic.com
   ledger      /repo/.ctxra/usage.jsonl
@@ -132,6 +134,7 @@ ctxra handoff validate packet.json # exit 1 when invalid
 | `loopGuard.ttlMs` | 600000 | How long a repeat stays "the same loop" |
 | `idleGuard.minExtraUsd` | 1 | Say something only when continuing after the prompt cache expired costs at least this much extra |
 | `idleGuard.pauseOnExpired` | false | Stop that first late request once, with the cost in the message; sending again continues |
+| `idleGuard.autoHandoff` | false | The same pause, with a handoff packet already drafted from the local log ([how it works](idle-handoff.md)); also `ctxra proxy --auto-handoff` |
 | `idleGuard.warnAfterMinutes` | 50 | When `ctxra metrics` starts listing an idle session with a 1-hour cache |
 | `secretGuard.mode` | off | `warn` reports credentials found in requests; `block` also stops requests with a clearly recognizable key |
 | `prices` | estimate table | Override with your contract rates; `default` catches unknown models |
@@ -151,6 +154,6 @@ A request counts once its answer is complete. Agents that work in parallel can t
 | `x-ctxra-action: warn` repeatedly on one prompt | That is the loop guard: the agent is retrying the same call. Fix the tool, or raise `repeatThreshold` |
 | `429 ctxra_blocked`, "Identical tool call" | The loop guard stopped the agent. Type what it should do instead; that starts the count over |
 | `403 ctxra_secret_blocked` | You set `secretGuard.mode` to `block` and the conversation contains a key. `/rewind` to before it, or start a new session |
-| `403 ctxra_paused` | You turned on `idleGuard.pauseOnExpired` and the session's prompt cache has expired. Send again to continue |
+| `403 ctxra_paused` | You turned on `idleGuard.pauseOnExpired` or `autoHandoff` and the session's prompt cache has expired. Send again to continue, or run the command in the message to start a new session |
 | Costs look off | Prices are estimates by default; set your real rates under `prices`. Ledger rows with `usageEstimated: true` had no usage from the provider |
 | `502 ctxra_upstream_error` | Upstream unreachable/timeout — check `--upstream` and `proxy.timeoutMs` |

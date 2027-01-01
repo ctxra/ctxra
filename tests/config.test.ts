@@ -106,7 +106,7 @@ test('loadConfig: invalid values are rejected with the field name', () => {
 
 test('mergeConfig: idleGuard fields are merged and checked', () => {
   const { idleGuard } = mergeConfig(defaultConfig(), { idleGuard: { pauseOnExpired: true, minExtraUsd: 2 } });
-  assert.deepEqual(idleGuard, { enabled: true, warnAfterMinutes: 50, minExtraUsd: 2, pauseOnExpired: true });
+  assert.deepEqual(idleGuard, { enabled: true, warnAfterMinutes: 50, minExtraUsd: 2, pauseOnExpired: true, autoHandoff: false });
   assert.throws(() => mergeConfig(defaultConfig(), { idleGuard: { pauseOnExpired: 'yes' as never } }), /idleGuard\.pauseOnExpired must be a boolean/);
   assert.throws(() => mergeConfig(defaultConfig(), { idleGuard: { minExtraUsd: -1 } }), /idleGuard\.minExtraUsd/);
 });

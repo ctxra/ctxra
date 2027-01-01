@@ -1,12 +1,15 @@
 //! `axum` reverse proxy: metered/guarded model API endpoints, health and
 //! metrics endpoints, and transparent passthrough for everything else.
 
+use crate::claude_audit::claude_config_dir;
 use crate::config::SecretGuardMode;
 use crate::config::{CtxraConfig, CTXRA_VERSION};
 use crate::finops::{
     clean_id, normalize_usage, Action, Caller, DecisionReason, FinOpsEngine, FinOpsEngineOptions,
     FinOpsSnapshot, NormalizedUsage, PreflightResult, RecordOptions, RecordOutcome,
 };
+use crate::handoff_store::HandoffStore;
+use crate::idle_handoff::{draft_idle_handoff, new_session_command, typed_request_of};
 use crate::request_guard::RequestSecretGuard;
 use crate::tokens::{canonical_json, estimate_tokens, js_f64_string, short_hash, TokenCounter};
 use crate::util::{iso_string, now_ms};
@@ -61,6 +64,8 @@ pub struct ProxyRequestLog {
     pub repeats: Option<u64>,
     /// Estimated extra cost because the session's prompt cache had expired.
     pub idle_extra_usd: f64,
+    /// Opens a new session instead of continuing one whose cache has expired.
+    pub new_session_command: Option<String>,
     pub duration_ms: f64,
     pub blocked_by: Option<Vec<String>>,
 }
@@ -140,6 +145,9 @@ pub fn format_log_event(event: &ProxyLogEvent) -> String {
                     parts.push(format!("blocked={}", blocked.join(",")));
                 }
             }
+            if let Some(command) = &r.new_session_command {
+                parts.push(format!("· new session instead: {command}"));
+            }
             parts.join(" ")
         }
     }
@@ -159,6 +167,8 @@ pub struct ProxyOptions {
     pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     pub host: Option<String>,
     pub port: Option<u16>,
+    /// Where Claude Code keeps its session logs, for `idleGuard.autoHandoff`.
+    pub claude_dir: Option<std::path::PathBuf>,
 }
 
 impl ProxyOptions {
@@ -172,6 +182,7 @@ impl ProxyOptions {
             now: None,
             host: None,
             port: None,
+            claude_dir: None,
         }
     }
 }
@@ -186,6 +197,7 @@ struct ProxyState {
     started_at: i64,
     upstream_base: String,
     upstream_display: String,
+    claude_dir: std::path::PathBuf,
     client: reqwest::Client,
 }
 
@@ -947,6 +959,49 @@ fn action_headers(decision: &PreflightResult) -> Vec<(String, String)> {
     headers
 }
 
+/// Has a packet ready for a paused session. The pause works without one, so a failure is only logged.
+async fn auto_handoff(
+    state: &ProxyState,
+    decision: &mut PreflightResult,
+    body: &Value,
+    path: &str,
+) {
+    let Some(session_id) = decision.caller.session_id.clone() else {
+        return;
+    };
+    if decision.idle.handoff_id.is_some() {
+        return; // drafted before a restart of the proxy
+    }
+    let request = match decision.caller.agent_id {
+        None => typed_request_of(body),
+        Some(_) => String::new(),
+    };
+    let store = HandoffStore::new(state.engine.data_dir.join("handoffs.jsonl"));
+    let (claude_dir, now) = (state.claude_dir.clone(), (state.now)());
+    // A long session has a large log.
+    let drafted = tokio::task::spawn_blocking(move || {
+        draft_idle_handoff(&session_id, &request, &claude_dir, &store, now)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    match drafted {
+        Ok(Some(packet)) => state.engine.attach_handoff(decision, &packet.id),
+        Ok(None) => {}
+        Err(error) => log_error(state, path, &format!("no handoff packet: {error}")),
+    }
+}
+
+fn new_session_command_of(state: &ProxyState, decision: &PreflightResult) -> Option<String> {
+    let session_id = decision.caller.session_id.as_deref()?;
+    let saved = decision.idle.handoff_id.as_deref();
+    (decision.idle.extra_usd > 0.0).then(|| {
+        new_session_command(
+            session_id,
+            saved.map(|id| (id, state.engine.data_dir.as_path())),
+        )
+    })
+}
+
 /// Claude Code sends the first two headers; Codex sends `session-id`.
 fn caller_of(headers: &HeaderMap) -> Caller {
     let id = |name: &str| clean_id(headers.get(name).and_then(|v| v.to_str().ok()));
@@ -986,7 +1041,7 @@ async fn handle_metered(
         }
     };
 
-    let decision = state
+    let mut decision = state
         .engine
         .preflight_from(&parsed, caller_of(&parts.headers));
     tracing::debug!(
@@ -998,10 +1053,11 @@ async fn handle_metered(
     );
 
     if decision.action == Action::Block {
-        let blocking: Vec<&DecisionReason> = decision
+        let blocking: Vec<DecisionReason> = decision
             .reasons
             .iter()
             .filter(|reason| reason.action == Action::Block)
+            .cloned()
             .collect();
         let blocked_by: Vec<String> = blocking.iter().map(|reason| reason.code.clone()).collect();
         // Agents retry a 429 on their own, which would skip past the pause before the user sees it.
@@ -1011,6 +1067,9 @@ async fn handle_metered(
         } else {
             StatusCode::TOO_MANY_REQUESTS
         };
+        if paused && state.config.idle_guard.auto_handoff {
+            auto_handoff(&state, &mut decision, &parsed, &path).await;
+        }
         state.engine.record(
             &decision,
             RecordOptions {
@@ -1032,6 +1091,7 @@ async fn handle_metered(
                 cache_hit_ratio: None,
                 repeats: Some(decision.loop_check.repeats),
                 idle_extra_usd: decision.idle.extra_usd,
+                new_session_command: new_session_command_of(&state, &decision),
                 duration_ms: ((state.now)() - started) as f64,
                 blocked_by: Some(blocked_by.clone()),
             },
@@ -1044,9 +1104,13 @@ async fn handle_metered(
         );
         if paused {
             let message = format!(
-                "Ctxra paused this request once: {}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff auto --session {}). Asking this session to write the packet costs the same as continuing.",
+                "Ctxra paused this request once: {}. Send it again to continue, or start a new session from {}, made on this computer without a model. In the project folder: {} — Asking this session to write the packet costs the same as continuing.",
                 blocking[0].message,
-                decision.caller.session_id.as_deref().unwrap_or_default()
+                match decision.idle.handoff_id {
+                    Some(_) => "the handoff packet that is ready",
+                    None => "a handoff packet",
+                },
+                new_session_command_of(&state, &decision).unwrap_or_default()
             );
             let body = error_body("ctxra_paused", &message, Some(extra));
             let mut headers = action_headers(&decision);
@@ -1351,6 +1415,7 @@ async fn forward_metered(
             cache_hit_ratio: rec.cache_hit_ratio,
             repeats: Some(decision.loop_check.repeats),
             idle_extra_usd: decision.idle.extra_usd,
+            new_session_command: new_session_command_of(&state, &decision),
             duration_ms: ((state.now)() - started) as f64,
             blocked_by: None,
         },
@@ -1429,6 +1494,7 @@ impl SseStream {
                 cache_hit_ratio: rec.cache_hit_ratio,
                 repeats: Some(self.decision.loop_check.repeats),
                 idle_extra_usd: self.decision.idle.extra_usd,
+                new_session_command: new_session_command_of(&self.state, &self.decision),
                 duration_ms: ((self.state.now)() - self.started) as f64,
                 blocked_by: None,
             },
@@ -1598,6 +1664,11 @@ pub fn build_proxy_handler(options: ProxyOptions) -> Result<(Router, Arc<FinOpsE
         }),
     ));
 
+    let claude_dir = options.claude_dir.clone().unwrap_or_else(|| {
+        let names = ["CLAUDE_CONFIG_DIR", "HOME"];
+        let env = names.map(|name| (name.to_string(), std::env::var(name).unwrap_or_default()));
+        claude_config_dir(&env.into())
+    });
     let state = ProxyState {
         config,
         engine: engine.clone(),
@@ -1607,6 +1678,7 @@ pub fn build_proxy_handler(options: ProxyOptions) -> Result<(Router, Arc<FinOpsE
         started_at,
         upstream_base,
         upstream_display,
+        claude_dir,
         client,
     };
 
@@ -1789,6 +1861,7 @@ mod tests {
             cache_hit_ratio: Some(0.769),
             repeats: Some(2),
             idle_extra_usd: 0.0,
+            new_session_command: None,
             duration_ms: 12.4,
             blocked_by: None,
         });

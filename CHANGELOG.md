@@ -2,6 +2,27 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
+## v0.1.5 (2027-01-02)
+
+### Added
+
+- `ctxra proxy --auto-handoff` (or `idleGuard.autoHandoff`): when a session comes back after its prompt cache expired, its first request is paused once with a handoff packet already drafted from the local log, without a model call. The message has one command that starts a new session with it; sending again continues the old one. Off by default.
+- The ledger links a late return, its packet and the session started from it (`idleMs`, `idleTokens`, `handoffId`, `fromHandoffId`), so you can measure the effect. There is no measured saving yet. See [`docs/idle-handoff.md`](docs/idle-handoff.md).
+
+### Changed
+
+- The message of a paused request, the proxy log and `ctxra metrics` show one command that opens the new session, instead of only the one that drafts the packet.
+
+### Fixed
+
+- Dollar amounts have thousands separators: `$8,504.54` instead of `$8504.54`.
+
+### Documentation
+
+- Why two runs of `ctxra audit` can show slightly different totals: the 30-day window moves with the clock. Responses are not counted twice.
+- The README says that Ctxra is not affiliated with Anthropic or OpenAI.
+- Design drafts, not implemented: adapters for Codex and Cursor, and the secret layer as its own crate. See [`docs/roadmap-next.md`](docs/roadmap-next.md).
+
 ## v0.1.4 (2026-12-31)
 
 ### Added

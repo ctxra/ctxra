@@ -17,6 +17,7 @@ use crate::handoff::{
     validate_handoff_packet, HandoffCreateOptions, DEFAULT_HANDOFF_TOKEN_BUDGET,
 };
 use crate::handoff_store::HandoffStore;
+use crate::idle_handoff::new_session_command;
 use crate::proxy::{
     format_log_event, render_prometheus, start_proxy_server, ProxyLogEvent, ProxyLogger,
     ProxyOptions,
@@ -145,6 +146,8 @@ Options:
   --daily-tokens <n>    Override daily token cap
   --monthly-tokens <n>  Override monthly token cap
   --warn-ratio <0-1>    Warn threshold as a fraction of each cap (default 0.8)
+  --auto-handoff        When a session comes back after its prompt cache expired, pause its first
+                        request once and have a handoff packet ready, made without a model
   --quiet               Do not log requests
   -h, --help            Show this help\n"
         .to_string()
@@ -245,6 +248,8 @@ struct ProxyCmd {
     monthly_tokens: Option<String>,
     #[arg(long = "warn-ratio")]
     warn_ratio: Option<String>,
+    #[arg(long = "auto-handoff")]
+    auto_handoff: bool,
     #[arg(long)]
     quiet: bool,
     #[arg(short = 'h', long = "help")]
@@ -1013,6 +1018,10 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
     let mut overrides = Map::new();
     overrides.insert("proxy".to_string(), Value::Object(proxy_patch));
     overrides.insert("budgets".to_string(), Value::Object(budgets_patch));
+    if cmd.auto_handoff {
+        let guard = json!({"enabled": true, "autoHandoff": true});
+        overrides.insert("idleGuard".to_string(), guard);
+    }
     let overrides_value = Value::Object(overrides);
 
     let Some(loaded) = load_config_or_report(io, cmd.config.as_deref(), Some(&overrides_value))
@@ -1046,6 +1055,7 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
         now: Some(io.now.clone()),
         host: None,
         port: None,
+        claude_dir: Some(claude_config_dir(&io.env)),
     })
     .await;
 
@@ -1082,7 +1092,9 @@ async fn cmd_proxy(args: &[String], io: &CliIo) -> i32 {
         format!(
             "  idle guard  prompt cache expired and {}+ extra → {}",
             fmt_usd(idle_guard.min_extra_usd),
-            if idle_guard.pause_on_expired {
+            if idle_guard.auto_handoff {
+                "pause once with a handoff packet ready"
+            } else if idle_guard.pause_on_expired {
                 "pause once"
             } else {
                 "warn"
@@ -1257,10 +1269,10 @@ pub fn format_metrics_report(snap: &FinOpsSnapshot, source: &str, endpoint: &str
             ));
         }
         if !idle.sessions.is_empty() {
-            lines.push(
-                "    → start a new session from a handoff packet instead: ctxra handoff auto --session <id>"
-                    .to_string(),
-            );
+            lines.push(format!(
+                "    → start a new session from a handoff packet instead, in the project folder: {}",
+                new_session_command("<id>", None)
+            ));
         }
     }
     lines.push(String::new());
@@ -2009,6 +2021,7 @@ pub fn default_config_for_cli() -> CtxraConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::{iso_string, parse_iso_ms};
 
     fn io_for(
         cwd: &Path,
@@ -2078,7 +2091,7 @@ mod tests {
         let dir = temp_dir("help");
         let (code, out, _) = cli(&dir, &["--version"]).await;
         assert_eq!(code, 0);
-        assert_eq!(out.trim(), "0.1.4");
+        assert_eq!(out.trim(), "0.1.5");
 
         let (code, out, _) = cli(&dir, &[]).await;
         assert_eq!(code, 0);
@@ -2626,6 +2639,43 @@ Next: ctxra connect claude
         }
         let (_, help, _) = cli(&dir, &["audit", "--help"]).await;
         assert!(help.contains("--share"), "{help}");
+    }
+
+    #[tokio::test]
+    async fn audit_shows_less_later_only_by_responses_that_left_the_window() {
+        let now = parse_iso_ms("2026-12-30T01:00:00.000Z").unwrap();
+        let edge = now - 30 * 86_400_000;
+        let row = |id: &str, at: i64, output: u64| {
+            json!({"type": "assistant", "timestamp": iso_string(at), "sessionId": "s", "message": {
+                "id": id, "model": "claude-opus-5-5", "usage": {"output_tokens": output}}})
+            .to_string()
+        };
+        // Every response is logged twice, and a resumed session has copied both with a later time.
+        let log = |shift: i64| {
+            [
+                row("old", edge + shift, 5_500),
+                row("old", edge + shift, 5_500),
+                row("new", now - 1000, 1),
+                row("new", now - 1000 + shift, 425_227_000),
+            ]
+            .join("\n")
+        };
+        let home = temp_dir("audit-window");
+        let project = home.join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.jsonl"), log(0)).unwrap();
+        std::fs::write(project.join("b.jsonl"), log(500)).unwrap();
+
+        let at = |time: i64| audit_claude_logs(&default_config(), &home, time);
+        let shown = |time: i64| (at(time).responses, format!("{:.2}", at(time).cost_usd));
+        assert_eq!(at(now), at(now));
+        assert_eq!(shown(now), (2, "8504.65".to_string()));
+        assert_eq!(shown(now + 1), (1, "8504.54".to_string()));
+
+        let env = [("CLAUDE_CONFIG_DIR", home.to_str().unwrap())];
+        let dir = temp_dir("audit-window-share");
+        let (_, out, _) = cli_with_env(&dir, &env, &["audit", "--share"]).await;
+        assert!(out.contains(" · $8,504.65 at API list prices · "), "{out}");
     }
 
     #[tokio::test]

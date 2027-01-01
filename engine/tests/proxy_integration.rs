@@ -205,6 +205,7 @@ async fn start_harness(overrides: Value, stream: bool, usage: Option<Value>) -> 
         now: None,
         host: None,
         port: None,
+        claude_dir: None,
     })
     .await
     .unwrap();
@@ -265,7 +266,7 @@ async fn health_reports_status_upstream_budget_and_pricing_note() {
 
     assert_eq!(body["status"], "ok");
     assert_eq!(body["service"], "ctxra");
-    assert_eq!(body["version"], "0.1.4");
+    assert_eq!(body["version"], "0.1.5");
     assert!(body["uptimeSeconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(body["upstream"], h.upstream.url);
     assert_eq!(body["budget"]["action"], "allow");
@@ -771,8 +772,22 @@ async fn loop_guard_blocks_the_same_request_at_the_cap_without_hitting_upstream(
 
 /// A proxy that starts with a ledger whose session last wrote 200,000 tokens to the 1-hour cache two hours ago.
 async fn start_with_expired_session(idle_guard: Value) -> (RunningProxy, FakeUpstream) {
+    let (proxy, upstream, _) = start_with_expired_session_and_log(idle_guard, None).await;
+    (proxy, upstream)
+}
+
+/// The same with a Claude Code log of that session. Also returns the folder with `.ctxra` in it.
+async fn start_with_expired_session_and_log(
+    idle_guard: Value,
+    log: Option<&str>,
+) -> (RunningProxy, FakeUpstream, PathBuf) {
     let upstream = fake_upstream(false, None).await;
     let dir = temp_dir("idle");
+    let claude_dir = dir.join("claude");
+    std::fs::create_dir_all(claude_dir.join("projects/p")).unwrap();
+    if let Some(log) = log {
+        std::fs::write(claude_dir.join("projects/p/s1.jsonl"), log).unwrap();
+    }
     let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
     let record = json!({
         "ts": two_hours_ago.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -794,15 +809,16 @@ async fn start_with_expired_session(idle_guard: Value) -> (RunningProxy, FakeUps
         config,
         engine: None,
         data_dir: None,
-        cwd: Some(dir),
+        cwd: Some(dir.clone()),
         logger: None,
         now: None,
         host: None,
         port: None,
+        claude_dir: Some(claude_dir),
     })
     .await
     .unwrap();
-    (proxy, upstream)
+    (proxy, upstream, dir)
 }
 
 async fn send_as_s1(proxy: &RunningProxy, text: &str) -> reqwest::Response {
@@ -860,6 +876,112 @@ async fn idle_guard_pauses_once_with_a_status_agents_do_not_retry() {
     assert_eq!((&idle["paused"], &idle["warned"]), (&json!(1), &json!(1)));
     proxy.close().await;
     upstream.handle.abort();
+}
+
+fn session_log() -> String {
+    let goal = format!("fix the login, key {}", fake_key());
+    let reply = json!([{"type": "text", "text": "Login works, tests are left."}]);
+    format!(
+        "{}\n{}",
+        json!({"type": "user", "cwd": "/work/shop", "message": {"role": "user", "content": goal}}),
+        json!({"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": reply}})
+    )
+}
+
+fn packets(dir: &std::path::Path) -> Vec<ctxra_engine::HandoffPacket> {
+    ctxra_engine::HandoffStore::new(dir.join(".ctxra/handoffs.jsonl")).all()
+}
+
+async fn paused_message(response: reqwest::Response) -> String {
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.unwrap();
+    body["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn auto_handoff_has_a_packet_ready_and_continuing_keeps_the_session_as_it_was() {
+    let (proxy, upstream, dir) =
+        start_with_expired_session_and_log(json!({"autoHandoff": true}), Some(&session_log()))
+            .await;
+    let message = paused_message(send_as_s1(&proxy, "hello again").await).await;
+    let drafted = packets(&dir);
+    assert_eq!(drafted.len(), 1);
+    let command = format!(
+        "claude \"$(ctxra handoff show {} --data-dir '{}')\"",
+        drafted[0].id,
+        dir.join(".ctxra").display()
+    );
+    assert!(message.contains(&command), "{message}");
+    assert_eq!(upstream.hits.lock().unwrap().len(), 0); // no model was called for the packet
+    let text = serde_json::to_string(&drafted[0]).unwrap();
+    for part in [
+        "fix the login",
+        "last request: hello again ",
+        "tests are left",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("A1b2C3d4"), "{text}");
+
+    // Cancelled: the user sends again. The request passes unchanged and no second packet is drafted.
+    assert_eq!(send_as_s1(&proxy, "yes, continue").await.status(), 200);
+    let sent: Value = serde_json::from_str(&upstream.hits.lock().unwrap()[0].body).unwrap();
+    assert_eq!(
+        sent["messages"][0]["content"],
+        format!("yes, continue {}", "word".repeat(210_000))
+    );
+    assert_eq!(packets(&dir).len(), 1);
+    let ledger = std::fs::read_to_string(dir.join(".ctxra/usage.jsonl")).unwrap();
+    let rows: Vec<Value> = ledger
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|row| json!([row["outcome"], row["handoffId"]]))
+        .collect();
+    let id = &drafted[0].id;
+    assert_eq!(rows, [json!(["blocked", id]), json!(["completed", id])]);
+    proxy.close().await;
+    upstream.handle.abort();
+}
+
+#[tokio::test]
+async fn auto_handoff_still_pauses_when_no_packet_can_be_made() {
+    for (log, folder_in_the_way) in [
+        (None, false),
+        (Some("not json".to_string()), false),
+        (Some(session_log()), true),
+    ] {
+        let (proxy, upstream, dir) =
+            start_with_expired_session_and_log(json!({"autoHandoff": true}), log.as_deref()).await;
+        if folder_in_the_way {
+            std::fs::create_dir(dir.join(".ctxra/handoffs.jsonl")).unwrap();
+        }
+        let message = paused_message(send_as_s1(&proxy, "hello again").await).await;
+        assert!(
+            message.contains("claude \"$(ctxra handoff auto --session s1)\""),
+            "{message}"
+        );
+        assert!(packets(&dir).is_empty());
+        assert_eq!(send_as_s1(&proxy, "continue").await.status(), 200);
+        proxy.close().await;
+        upstream.handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn auto_handoff_is_off_by_default_and_off_with_the_guard() {
+    for (idle_guard, status) in [
+        (json!({}), 200),
+        (json!({"pauseOnExpired": true}), 403),
+        (json!({"enabled": false, "autoHandoff": true}), 200),
+    ] {
+        let (proxy, upstream, dir) =
+            start_with_expired_session_and_log(idle_guard, Some(&session_log())).await;
+        assert_eq!(send_as_s1(&proxy, "hello again").await.status(), status);
+        assert!(packets(&dir).is_empty());
+        proxy.close().await;
+        upstream.handle.abort();
+    }
 }
 
 fn fake_key() -> String {
@@ -1053,6 +1175,7 @@ async fn upstream_failure_returns_502_and_records_an_error() {
         now: None,
         host: None,
         port: None,
+        claude_dir: None,
     })
     .await
     .unwrap();
@@ -1137,6 +1260,7 @@ async fn port_conflict_fails_with_eaddrinuse() {
         now: None,
         host: None,
         port: None,
+        claude_dir: None,
     })
     .await;
     let err = match result {

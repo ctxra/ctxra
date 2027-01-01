@@ -744,6 +744,8 @@ pub struct IdleCheck {
     /// What writing them costs on top of reading them from the cache; 0 when there is nothing to report.
     #[serde(serialize_with = "ser_js_f64")]
     pub extra_usd: f64,
+    /// The packet drafted for this return, if there is one.
+    pub handoff_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -756,6 +758,8 @@ pub struct PreflightResult {
     #[serde(rename = "loop")]
     pub loop_check: LoopCheck,
     pub idle: IdleCheck,
+    /// Set when this session's first message carries a packet that was drafted for an idle session.
+    pub from_handoff_id: Option<String>,
     pub budget: BudgetCheck,
     pub now: i64,
 }
@@ -817,6 +821,16 @@ pub struct UsageRecord {
     /// Estimated extra cost of continuing after the cache expired; 0 when it had not.
     #[serde(serialize_with = "ser_js_f64")]
     pub idle_extra_usd: f64,
+    /// How long the session was idle before this late request; 0 when its cache had not expired.
+    #[serde(serialize_with = "ser_js_f64")]
+    pub idle_ms: f64,
+    /// Estimated tokens that continuing writes to the cache again.
+    #[serde(serialize_with = "ser_js_f64")]
+    pub idle_tokens: f64,
+    /// The packet drafted for this return. On a request that was not blocked, the user continued anyway.
+    pub handoff_id: Option<String>,
+    /// The drafted packet this session started from; on its first request only.
+    pub from_handoff_id: Option<String>,
     pub duplicate_prefix: bool,
     #[serde(serialize_with = "ser_js_f64")]
     pub prefix_tokens: f64,
@@ -1014,6 +1028,8 @@ struct CachedContext {
     prompt_tokens_est: f64,
     /// The user was already asked once since the cache expired.
     paused: bool,
+    /// The packet drafted since the cache expired.
+    handoff_id: Option<String>,
 }
 
 /// Session, subagent and model: caches belong to one model, and subagents have their own.
@@ -1061,6 +1077,7 @@ const MINUTE_MS: i64 = 60_000;
 const CACHE_TTL_5M_MS: i64 = 5 * MINUTE_MS;
 const CACHE_TTL_1H_MS: i64 = 60 * MINUTE_MS;
 const IDLE_SESSION_SHOWN_MS: i64 = 24 * CACHE_TTL_1H_MS;
+const MAX_OPEN_HANDOFFS: usize = 20;
 const PREFIX_TTL_MS: i64 = 30 * 60_000;
 const MAX_SEEN_PREFIXES: usize = 1000;
 
@@ -1103,6 +1120,8 @@ struct EngineState {
     loop_window: VecDeque<LoopEntry>,
     cached_contexts: BTreeMap<ContextKey, CachedContext>,
     seen_prefixes: PrefixMap,
+    /// Drafted packets that no session has started from yet, with the session each came from.
+    open_handoffs: VecDeque<(String, String)>,
 }
 
 pub struct FinOpsEngine {
@@ -1138,6 +1157,51 @@ fn resolve_from(cwd: &Path, path: &Path) -> PathBuf {
 fn context_key(caller: &Caller, model: &str) -> Option<ContextKey> {
     let session_id = caller.session_id.clone()?;
     Some((session_id, caller.agent_id.clone(), model.to_string()))
+}
+
+/// The drafted packet in the first message of another session. Later messages can quote any packet.
+fn find_handoff(
+    open: &VecDeque<(String, String)>,
+    body: &Value,
+    caller: &Caller,
+) -> Option<String> {
+    let session_id = caller.session_id.as_ref()?;
+    if open.is_empty() || caller.agent_id.is_some() {
+        return None;
+    }
+    let messages = body.get("messages").or_else(|| body.get("input"))?;
+    let first = match messages {
+        Value::Array(list) => list.first()?.to_string(),
+        other => other.to_string(),
+    };
+    open.iter()
+        .find(|(id, from)| from != session_id && first.contains(id.as_str()))
+        .map(|(id, _)| id.clone())
+}
+
+/// Keeps the packets a new session may start from, also when they are read back from the ledger.
+fn track_handoff(st: &mut EngineState, record: &UsageRecord) {
+    if let Some(used) = &record.from_handoff_id {
+        st.open_handoffs.retain(|(id, _)| id != used);
+    }
+    let (Some(id), Some(session_id), RecordOutcome::Blocked) =
+        (&record.handoff_id, &record.session_id, record.outcome)
+    else {
+        return;
+    };
+    st.open_handoffs.retain(|(open, _)| open != id);
+    st.open_handoffs.push_back((id.clone(), session_id.clone()));
+    if st.open_handoffs.len() > MAX_OPEN_HANDOFFS {
+        st.open_handoffs.pop_front();
+    }
+    let key = (
+        session_id.clone(),
+        record.agent_id.clone(),
+        record.model.clone(),
+    );
+    if let Some(context) = st.cached_contexts.get_mut(&key) {
+        context.handoff_id = Some(id.clone());
+    }
 }
 
 impl FinOpsEngine {
@@ -1207,6 +1271,7 @@ impl FinOpsEngine {
             loop_window: VecDeque::new(),
             cached_contexts: BTreeMap::new(),
             seen_prefixes: PrefixMap::default(),
+            open_handoffs: VecDeque::new(),
         };
 
         let engine = FinOpsEngine {
@@ -1309,6 +1374,7 @@ impl FinOpsEngine {
             }
         }
 
+        let from_handoff_id = find_handoff(&st.open_handoffs, body, &caller);
         PreflightResult {
             caller,
             action,
@@ -1316,8 +1382,21 @@ impl FinOpsEngine {
             features,
             loop_check,
             idle,
+            from_handoff_id,
             budget,
             now,
+        }
+    }
+
+    /// Notes the packet that was drafted for a paused request, so the request and its repeats are
+    /// recorded with it.
+    pub fn attach_handoff(&self, decision: &mut PreflightResult, handoff_id: &str) {
+        decision.idle.handoff_id = Some(handoff_id.to_string());
+        let mut st = self.state.lock().unwrap();
+        if let Some(context) = context_key(&decision.caller, &decision.features.model)
+            .and_then(|key| st.cached_contexts.get_mut(&key))
+        {
+            context.handoff_id = Some(handoff_id.to_string());
         }
     }
 
@@ -1350,6 +1429,7 @@ impl FinOpsEngine {
             ttl_ms: 0,
             tokens: 0,
             extra_usd: 0.0,
+            handoff_id: None,
         };
         let context = context_key(caller, &features.model)
             .filter(|_| cfg.enabled)
@@ -1371,7 +1451,7 @@ impl FinOpsEngine {
             return none;
         }
         IdleCheck {
-            action: if cfg.pause_on_expired && !context.paused {
+            action: if (cfg.pause_on_expired || cfg.auto_handoff) && !context.paused {
                 Action::Block
             } else {
                 Action::Warn
@@ -1380,6 +1460,7 @@ impl FinOpsEngine {
             ttl_ms: context.ttl_ms,
             tokens,
             extra_usd,
+            handoff_id: context.handoff_id.clone(),
         }
     }
 
@@ -1443,6 +1524,7 @@ impl FinOpsEngine {
             tokens,
             prompt_tokens_est: record.prompt_tokens_est,
             paused: false,
+            handoff_id: None,
         };
         st.cached_contexts.insert(key, context);
     }
@@ -1750,6 +1832,10 @@ impl FinOpsEngine {
             loop_repeats: decision.loop_check.repeats as f64,
             idle_action: decision.idle.action,
             idle_extra_usd: round_to(decision.idle.extra_usd, 10),
+            idle_ms: decision.idle.idle_ms as f64,
+            idle_tokens: decision.idle.tokens as f64,
+            handoff_id: decision.idle.handoff_id.clone(),
+            from_handoff_id: decision.from_handoff_id.clone(),
             duplicate_prefix,
             prefix_tokens: prefix_tokens as f64,
             prompt_tokens_est: features.prompt_tokens as f64,
@@ -1819,6 +1905,7 @@ impl FinOpsEngine {
             t.idle_extra_usd += record.idle_extra_usd;
         }
         self.track_context(st, record);
+        track_handoff(st, record);
 
         let capped_tokens = (record.tokens - record.cache_read_tokens).max(0.0);
         if record.day_key == st.day.key {
@@ -2121,6 +2208,10 @@ fn parse_usage_record(raw: &Value) -> Option<UsageRecord> {
             _ => Action::Allow,
         },
         idle_extra_usd: num_or_zero(obj.get("idleExtraUsd")),
+        idle_ms: num_or_zero(obj.get("idleMs")),
+        idle_tokens: num_or_zero(obj.get("idleTokens")),
+        handoff_id: clean_id(obj.get("handoffId").and_then(|v| v.as_str())),
+        from_handoff_id: clean_id(obj.get("fromHandoffId").and_then(|v| v.as_str())),
         duplicate_prefix: matches!(obj.get("duplicatePrefix"), Some(Value::Bool(true))),
         prefix_tokens: num_or_zero(obj.get("prefixTokens")),
         prompt_tokens_est: num_or_zero(obj.get("promptTokensEst")),
@@ -2825,6 +2916,71 @@ mod tests {
             h.finish(&h.ask(), 0, 200_000, 0); // the cache is back, so the next expiry asks again
             assert_eq!(h.engine.snapshot().idle.unwrap().paused, round);
         }
+    }
+
+    #[test]
+    fn idle_guard_ledger_links_a_late_return_to_its_packet_and_the_session_started_from_it() {
+        let dir = temp_dir("idle");
+        let first = IdleHarness::new(json!({"autoHandoff": true}), dir.clone());
+        first.finish(&first.ask(), 0, 200_000, 0);
+        first.wait(120);
+        let mut paused = first.ask();
+        assert_eq!(paused.action, Action::Block); // autoHandoff pauses by itself
+        let id = "ho_20261230_abc123";
+        first.engine.attach_handoff(&mut paused, id);
+        let blocked = RecordOptions {
+            outcome: RecordOutcome::Blocked,
+            ..Default::default()
+        };
+        first.engine.record(&paused, blocked);
+
+        // After a restart of the proxy the same return keeps its packet.
+        let h = IdleHarness::new(json!({"autoHandoff": true}), dir);
+        h.wait(121);
+        assert_eq!(h.ask().idle.handoff_id.as_deref(), Some(id));
+
+        let start = |from: Caller, messages: Value| {
+            let body = body(messages, json!({"model": "claude-opus-5-5"}));
+            h.engine.preflight_from(&body, from)
+        };
+        let text = format!("# Ctxra handoff packet · {id}");
+        let packet = json!([{"role": "user", "content": text}]);
+        let quoted = json!([{"role": "user", "content": "list packets"}, packet[0]]);
+        for (from, messages) in [
+            (caller("s1", None), &packet), // the session the packet came from
+            (caller("s2", None), &quoted),
+            (caller("s2", Some("a1")), &packet),
+        ] {
+            assert_eq!(start(from, messages.clone()).from_handoff_id, None);
+        }
+        let started = start(caller("s2", None), packet.clone());
+        assert_eq!(started.from_handoff_id.as_deref(), Some(id));
+        h.finish(&started, 0, 30_000, 0);
+        let again = start(caller("s2", None), packet); // once is enough to link the session
+        assert_eq!(again.from_handoff_id, None);
+
+        let ledger = std::fs::read_to_string(&h.engine.ledger_path).unwrap();
+        let rows: Vec<Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let late = rows.iter().find(|row| row["handoffId"] == id).unwrap();
+        assert_eq!(
+            json!([
+                late["sessionId"],
+                late["outcome"],
+                late["idleMs"],
+                late["idleTokens"],
+                late["idleExtraUsd"]
+            ]),
+            json!(["s1", "blocked", 120 * MINUTE, 200_000, 1.56])
+        );
+        let started: Vec<Value> = rows
+            .iter()
+            .filter(|row| row["fromHandoffId"] == id)
+            .map(|row| json!([row["sessionId"], row["cacheCreationTokens"]]))
+            .collect();
+        assert_eq!(started, [json!(["s2", 30_000])]);
     }
 
     #[test]

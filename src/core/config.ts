@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from './tokens.js';
 
-export const CTXRA_VERSION = '0.1.4';
+export const CTXRA_VERSION = '0.1.5';
 export const CONFIG_VERSION = 1;
 
 export const PRICING_NOTE =
@@ -77,6 +77,8 @@ export interface IdleGuardSettings {
   minExtraUsd: number;
   /** Stop the first request after the cache expired once, so the user can hand off instead. Sending again continues. */
   pauseOnExpired: boolean;
+  /** Pause like `pauseOnExpired`, with a handoff packet already drafted from the local session log. */
+  autoHandoff: boolean;
 }
 
 export const SECRET_GUARD_MODES = ['off', 'warn', 'block'] as const;
@@ -155,6 +157,7 @@ export function defaultConfig(): CtxraConfig {
       warnAfterMinutes: 50,
       minExtraUsd: 1,
       pauseOnExpired: false,
+      autoHandoff: false,
     },
     secretGuard: { mode: 'off' },
     // Published standard rates of 2026-12-30: platform.claude.com and developers.openai.com pricing pages.
@@ -300,7 +303,7 @@ export function mergeConfig(base: CtxraConfig, patch: unknown, source = 'config'
   if (patch.idleGuard !== undefined) {
     if (!isRecord(patch.idleGuard)) throw new Error(`${source}: idleGuard must be an object`);
     const g = patch.idleGuard;
-    for (const field of ['enabled', 'pauseOnExpired'] as const) {
+    for (const field of ['enabled', 'pauseOnExpired', 'autoHandoff'] as const) {
       const v = g[field];
       if (v === undefined) continue;
       if (typeof v !== 'boolean') throw new Error(`${source}: idleGuard.${field} must be a boolean`);
