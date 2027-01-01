@@ -1,7 +1,9 @@
 import http from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
+import { claudeConfigDir } from '../core/claude-audit.js';
 import { CTXRA_VERSION, type CtxraConfig } from '../core/config.js';
 import {
   FinOpsEngine,
@@ -14,6 +16,8 @@ import {
   type PreflightResult,
   type RecordOptions,
 } from '../core/finops.js';
+import { HandoffStore } from '../core/handoff-store.js';
+import { draftIdleHandoff, newSessionCommand, typedRequestOf } from '../core/idle-handoff.js';
 import { TokenCounter, canonicalJson, estimateTokens, isRecord, shortHash } from '../core/tokens.js';
 import { RequestSecretGuard, secretBlockMessage } from './request-guard.js';
 
@@ -62,6 +66,8 @@ export interface ProxyRequestLog {
   repeats?: number;
   /** Estimated extra cost because the session's prompt cache had expired. */
   idleExtraUsd?: number;
+  /** Opens a new session instead of continuing one whose cache has expired. */
+  newSessionCommand?: string;
   durationMs: number;
   blockedBy?: string[];
 }
@@ -98,6 +104,7 @@ export function formatLogEvent(event: ProxyLogEvent): string {
   if (event.repeats !== undefined && event.repeats > 1) parts.push(`repeats=${event.repeats}`);
   parts.push(`${Math.round(event.durationMs)}ms`);
   if (event.blockedBy && event.blockedBy.length > 0) parts.push(`blocked=${event.blockedBy.join(',')}`);
+  if (event.newSessionCommand) parts.push(`· new session instead: ${event.newSessionCommand}`);
   return parts.join(' ');
 }
 
@@ -108,6 +115,8 @@ export interface ProxyServerOptions {
   cwd?: string;
   logger?: ProxyLogger;
   now?: () => number;
+  /** Where Claude Code keeps its session logs, for `idleGuard.autoHandoff`. */
+  claudeDir?: string;
 }
 
 export interface RunningProxy {
@@ -136,6 +145,7 @@ interface HandlerContext {
   startedAt: number;
   upstreamBase: string;
   upstreamDisplay: string;
+  claudeDir: string;
 }
 
 function parseUpstream(upstreamUrl: string): { base: string; display: string } {
@@ -459,6 +469,7 @@ export function buildProxyHandler(options: ProxyServerOptions): {
     }),
     upstreamBase: upstream.base,
     upstreamDisplay: upstream.display,
+    claudeDir: options.claudeDir ?? claudeConfigDir(process.env),
   };
 
   const handler = (req: IncomingMessage, res: ServerResponse): void => {
@@ -632,6 +643,7 @@ async function handleMetered(
     // Agents retry a 429 on their own, which would skip past the pause before the user sees it.
     const paused = blockedBy.every((code) => code === 'cache_expired');
     const status = paused ? 403 : 429;
+    if (paused && ctx.config.idleGuard.autoHandoff) autoHandoff(decision, body, ctx, parsed.pathname);
     ctx.engine.record(decision, { outcome: 'blocked', httpStatus: status });
     ctx.logger({
       type: 'request',
@@ -645,13 +657,15 @@ async function handleMetered(
       cacheHitRatio: null,
       repeats: decision.loop.repeats,
       idleExtraUsd: decision.idle.extraUsd,
+      newSessionCommand: newSessionCommandOf(decision, ctx),
       durationMs: ctx.now() - started,
       blockedBy,
     });
 
     const isLoop = blockedBy.some((code) => code.startsWith('loop_'));
     if (paused) {
-      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from a handoff packet (ctxra handoff auto --session ${decision.caller.sessionId}). Asking this session to write the packet costs the same as continuing.`;
+      const packet = decision.idle.handoffId === null ? 'a handoff packet' : 'the handoff packet that is ready';
+      const message = `Ctxra paused this request once: ${blocking[0]!.message}. Send it again to continue, or start a new session from ${packet}, made on this computer without a model. In the project folder: ${newSessionCommandOf(decision, ctx)} — Asking this session to write the packet costs the same as continuing.`;
       sendJson(res, status, errorBody('ctxra_paused', message, { reasons: decision.reasons }), {
         ...actionHeadersOf(decision),
         'x-should-retry': 'false',
@@ -674,6 +688,24 @@ async function handleMetered(
   }
 
   await forwardMetered(req, res, parsed, raw, decision, ctx, started);
+}
+
+/** Has a packet ready for a paused session. The pause works without one, so a failure is only logged. */
+function autoHandoff(decision: PreflightResult, body: unknown, ctx: HandlerContext, pathname: string): void {
+  if (decision.idle.handoffId !== null) return; // drafted before a restart of the proxy
+  const { sessionId, agentId } = decision.caller;
+  try {
+    const store = new HandoffStore(path.join(ctx.engine.dataDir, 'handoffs.jsonl'));
+    const packet = draftIdleHandoff(sessionId!, agentId === null ? typedRequestOf(body) : '', ctx.claudeDir, store, ctx.now());
+    if (packet) ctx.engine.attachHandoff(decision, packet.id);
+  } catch (error) {
+    ctx.logger({ type: 'error', path: pathname, message: `no handoff packet: ${error instanceof Error ? error.message : String(error)}` });
+  }
+}
+
+function newSessionCommandOf({ caller, idle }: PreflightResult, ctx: HandlerContext): string | undefined {
+  if (idle.extraUsd === 0 || caller.sessionId === null) return undefined;
+  return newSessionCommand(caller.sessionId, idle.handoffId === null ? undefined : { id: idle.handoffId, dataDir: ctx.engine.dataDir });
 }
 
 function actionHeadersOf(decision: PreflightResult): Record<string, string> {
@@ -737,6 +769,7 @@ function forwardMetered(
           cacheHitRatio: rec.cacheHitRatio,
           repeats: decision.loop.repeats,
           idleExtraUsd: decision.idle.extraUsd,
+      newSessionCommand: newSessionCommandOf(decision, ctx),
           durationMs: ctx.now() - started,
         });
       };
@@ -807,6 +840,7 @@ function forwardMetered(
           cacheHitRatio: rec.cacheHitRatio,
           repeats: decision.loop.repeats,
           idleExtraUsd: decision.idle.extraUsd,
+      newSessionCommand: newSessionCommandOf(decision, ctx),
           durationMs: ctx.now() - started,
         });
         outHeaders['content-length'] = String(buf.length);

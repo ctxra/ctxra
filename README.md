@@ -212,7 +212,7 @@ ctxra handoff create|show|list|validate      handoff packets
 ctxra handoff auto                           draft one from a Claude Code session log, without a model
 ```
 
-`ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--data-dir`, `--quiet`. `ctxra audit --share` prints four anonymous lines — period, sessions, cost at API list prices, prompt-cache hit rate, and the cost of cache rebuilds after 60+ idle minutes — to paste on X, Hacker News or Slack. Totals only: no paths, session ids or project names.
+`ctxra proxy` options include `--upstream https://api.openai.com`, `--daily-usd`, `--monthly-usd`, `--daily-tokens`, `--monthly-tokens`, `--warn-ratio`, `--auto-handoff`, `--data-dir`, `--quiet`. `ctxra audit --share` prints four anonymous lines — period, sessions, cost at API list prices, prompt-cache hit rate, and the cost of cache rebuilds after 60+ idle minutes — to paste on X, Hacker News or Slack. Totals only: no paths, session ids or project names.
 
 ### Endpoints
 
@@ -233,6 +233,7 @@ Claude's prompt cache lives for one hour (or five minutes). Continue a large ses
 - `ctxra metrics` lists sessions whose cache expired in the last day or is about to, with the extra cost.
 - The first late request gets `x-ctxra-action: warn`, a log line and the header above. **Claude Code does not show response headers,** so look at the log or `ctxra metrics`.
 - Set `"idleGuard": { "pauseOnExpired": true }` to be asked in the agent itself: the first late request is stopped once with a message that shows the cost, and sending again continues. Nothing is dropped or rewritten.
+- Run `ctxra proxy --auto-handoff` to have the way out ready too: the same pause, with a handoff packet already drafted on your computer and one command that starts a new session with it. No model is called. [`docs/idle-handoff.md`](docs/idle-handoff.md) shows the flow and how to measure it.
 
 To start fresh instead, draft the packet with `ctxra handoff auto` in the project folder (or `--session <id>` from `ctxra metrics`). It copies the title, last request, last reply, edited files, last commands and unresolved tool failures from the Claude Code log on your computer, without calling a model. The log does not list decisions or files changed by shell commands, so read the packet and add those before you paste it. Asking the old session to write it costs as much as continuing, because that request writes the old context to the cache first. The guard has not been shown to save money yet; [`BENCHMARKS.md`](BENCHMARKS.md) compares both choices on real logs, with what is still unknown.
 
@@ -246,7 +247,7 @@ To start fresh instead, draft the packet with `ctxra handoff auto` in the projec
   "proxy": { "host": "127.0.0.1", "port": 8787, "upstreamUrl": "https://api.anthropic.com", "timeoutMs": 120000 },
   "budgets": { "dailyTokens": 2000000, "monthlyTokens": 40000000, "dailyUsd": 25, "monthlyUsd": 400, "warnRatio": 0.8 },
   "loopGuard": { "enabled": true, "windowSize": 64, "ttlMs": 600000, "repeatThreshold": 3, "blockThreshold": 5, "minStepChars": 24 },
-  "idleGuard": { "enabled": true, "warnAfterMinutes": 50, "minExtraUsd": 1, "pauseOnExpired": false },
+  "idleGuard": { "enabled": true, "warnAfterMinutes": 50, "minExtraUsd": 1, "pauseOnExpired": false, "autoHandoff": false },
   "secretGuard": { "mode": "off" },
   "prices": {
     "claude-sonnet-4-5": { "inputPerMTok": 3, "outputPerMTok": 15, "cacheReadPerMTok": 0.3, "cacheWritePerMTok": 3.75 },

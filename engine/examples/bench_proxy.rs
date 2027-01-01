@@ -69,6 +69,7 @@ async fn main() {
         now: None,
         host: None,
         port: None,
+        claude_dir: None,
     })
     .await
     .unwrap();
