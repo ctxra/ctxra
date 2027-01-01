@@ -68,6 +68,16 @@ pub fn month_key_of(ms: i64) -> String {
     }
 }
 
+/// Local midnight at the start of the day, or of the month, that `ms` is in.
+pub fn local_start_ms(ms: i64, of_month: bool) -> i64 {
+    let day = Local.timestamp_millis_opt(ms).single();
+    let day = day.map(|at| at.date_naive());
+    day.and_then(|day| if of_month { day.with_day(1) } else { Some(day) })
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .and_then(|start| Local.from_local_datetime(&start).earliest())
+        .map_or(ms, |start| start.timestamp_millis())
+}
+
 /// UTC `YYYYMMDD`, used by handoff packet ids.
 pub fn utc_yyyymmdd(ms: i64) -> String {
     match Utc.timestamp_millis_opt(ms).single() {
