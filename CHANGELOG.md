@@ -2,7 +2,7 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
-## Unreleased
+## v0.1.6 (2027-01-02)
 
 ### Fixed
 
