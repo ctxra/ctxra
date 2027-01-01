@@ -47,7 +47,7 @@ test('version and help', async () => {
   const dir = tempDir();
   const version = await cli(dir, '--version');
   assert.equal(version.code, 0);
-  assert.equal(version.out.trim(), '0.1.4');
+  assert.equal(version.out.trim(), '0.1.5');
 
   const help = await cli(dir);
   assert.equal(help.code, 0);

@@ -266,7 +266,7 @@ async fn health_reports_status_upstream_budget_and_pricing_note() {
 
     assert_eq!(body["status"], "ok");
     assert_eq!(body["service"], "ctxra");
-    assert_eq!(body["version"], "0.1.4");
+    assert_eq!(body["version"], "0.1.5");
     assert!(body["uptimeSeconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(body["upstream"], h.upstream.url);
     assert_eq!(body["budget"]["action"], "allow");
