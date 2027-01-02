@@ -2,6 +2,16 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
+## v0.1.7 (2027-01-02)
+
+### Changed
+
+- Rust engine: `ctxra audit` and `ctxra metrics` show bars for shares and caps, aligned columns, and colors on a terminal. Piped output and `NO_COLOR` have no colors. The text layout changed; scripts should read `--json`, which did not change, and neither did `--share`.
+
+### Fixed
+
+- Rust engine: the size estimate of a request counted images as text, by the length of their data. A session with images could look several times larger than it was and be stopped before it reached a cap. Images now count by their size in pixels, as the provider does.
+
 ## v0.1.6 (2027-01-02)
 
 ### Fixed

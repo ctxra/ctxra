@@ -7,6 +7,7 @@
 use crate::config::{
     resolve_price, BudgetCaps, CtxraConfig, ModelPrice, CTXRA_VERSION, PRICING_NOTE,
 };
+use crate::image_tokens::without_images;
 use crate::tokens::{canonical_json, estimate_tokens, js_string, sha256_hex};
 use crate::util::{
     day_key_of, fmt_amount, iso_string, month_key_of, now_ms, parse_iso_ms, ser_js_f64,
@@ -513,6 +514,35 @@ fn normalize_step_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Estimated tokens of each message, with images counted by their size.
+fn message_tokens_of(record: &serde_json::Map<String, Value>) -> Vec<u64> {
+    let mut images: Vec<u64> = Vec::new();
+    let mut texts = serde_json::Map::new();
+    for key in ["messages", "input"] {
+        match record.get(key) {
+            Some(Value::Array(items)) => {
+                let (items, tokens): (Vec<Value>, _) = items.iter().map(without_images).unzip();
+                texts.insert(key.to_string(), Value::Array(items));
+                images = tokens;
+                break; // `messages` wins, as in `extract_messages`
+            }
+            Some(other) => {
+                texts.insert(key.to_string(), other.clone());
+            }
+            None => {}
+        }
+    }
+    extract_messages(&texts)
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            estimate_tokens(&format!("{}: {}", m.role, m.text))
+                + MESSAGE_OVERHEAD_TOKENS
+                + images.get(i).unwrap_or(&0)
+        })
+        .collect()
+}
+
 pub fn extract_request_features(body: &Value, config: &CtxraConfig) -> RequestFeatures {
     let empty = serde_json::Map::new();
     let record = body.as_object().unwrap_or(&empty);
@@ -547,10 +577,7 @@ pub fn extract_request_features(body: &Value, config: &CtxraConfig) -> RequestFe
     let system_tokens = estimate_tokens(&system_text) + estimate_tokens(&tools_text);
 
     let messages = extract_messages(record);
-    let message_token_list: Vec<u64> = messages
-        .iter()
-        .map(|m| estimate_tokens(&format!("{}: {}", m.role, m.text)) + MESSAGE_OVERHEAD_TOKENS)
-        .collect();
+    let message_token_list = message_tokens_of(record);
     let message_tokens: u64 = message_token_list.iter().sum();
 
     let last_index: i64 = messages.len() as i64 - 1;
@@ -2778,6 +2805,29 @@ mod tests {
         }
         let last = (0..5).map(|_| engine.preflight_from(&same, caller("s2", None)).action);
         assert_eq!(last.last(), Some(Action::Block));
+    }
+
+    #[test]
+    fn images_count_by_size_not_by_the_length_of_their_data() {
+        let request = |width: u32| {
+            let data = crate::image_tokens::tests::png(width, 1350, 400_000);
+            let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+            let messages = json!([
+                {"role": "user", "content": "look at the page"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": "a.png"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [image]}]},
+            ]);
+            extract_request_features(&body(messages, json!({})), &default_config())
+        };
+        let features = request(1080); // 39 × 49 patches
+        assert!(
+            (1911..1960).contains(&features.message_tokens),
+            "{}",
+            features.message_tokens
+        );
+        // Another image is still another step for the loop guard.
+        assert_eq!(features.step_hash, request(1080).step_hash);
+        assert_ne!(features.step_hash, request(1000).step_hash);
     }
 
     /* ------------------------------- idle guard ------------------------------- */

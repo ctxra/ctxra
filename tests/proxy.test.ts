@@ -149,7 +149,7 @@ test('GET /health: reports status, upstream, budget, and pricing note', async ()
 
   assert.equal(body.status, 'ok');
   assert.equal(body.service, 'ctxra');
-  assert.equal(body.version, '0.1.6');
+  assert.equal(body.version, '0.1.7');
   assert.ok(body.uptimeSeconds >= 0);
   assert.equal(body.upstream, upstream.url);
   assert.equal(body.budget.action, 'allow');

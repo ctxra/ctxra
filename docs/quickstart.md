@@ -29,7 +29,7 @@ ctxra proxy
 ```
 
 ```
-ctxra proxy v0.1.6
+ctxra proxy v0.1.7
   listening   http://127.0.0.1:8787
   upstream    https://api.anthropic.com
   ledger      /repo/.ctxra/usage.jsonl
@@ -82,24 +82,27 @@ The layout looks like this (the numbers are made up):
 ```
 Ctxra metrics · live proxy http://127.0.0.1:8787
 
+  Spend (est.)  $13.40
   Requests      12 total · 11 completed · 1 blocked · 2 warned · 0 errors
-  Tokens        184.3k (input 61.2k · output 8.4k · cache read 114.7k · cache write 0)
-  Spend (est.)  $0.93
+  Tokens        1.84M (input 61.2k · output 8.4k · cache read 1.25M · cache write 520.4k)
 
   Budget        allow
-    day   2026-12-30   $0.93 / $25.00 (3.7%) · 69.6k / 2.00M tok (3.5%)
-    month 2026-12   $12.40 / $400.00 (3.1%) · 3.10M / 40.00M tok (7.8%)
+    2026-12-30  ███████████░░░░░░░░░  53.6%  $13.40 / $25.00
+                ██████░░░░░░░░░░░░░░  29.5%  590.0k / 2.00M tok
+    2026-12     █░░░░░░░░░░░░░░░░░░░   6.3%  $25.20 / $400.00
+                ██░░░░░░░░░░░░░░░░░░   7.8%  3.10M / 40.00M tok
 
-  Cache         reported 65.2% (read 114.7k · write 0) · estimated 41.0% from repeated prefixes
+  Cache hits    ██████████████░░░░░░  68.2%  read 1.25M · write 520.4k
+  Cache (est.)  41.0% from repeated prefixes
   Duplication   22.1k prefix tokens resent in 3 request(s) (12.0% of 184.3k prefix tokens)
   Loop guard    2 detected · 1 warned · 1 blocked
 
   By session (latest first)
-    0f3c1a52-6d0e-4b8e-9d57-2b7f1f0c9a11 9 req · 150.1k tok · $0.78
-      of which 2 subagent(s): $0.21
+    0f3c1a52-6d0e-4b8e-9d57-2b7f1f0c9a11     9 req     1.50M tok      $10.78
+      of which 2 subagent(s): $2.21
 ```
 
-`--json` for scripts, `--prometheus` for scraping. While the proxy is not running, `ctxra metrics` reads the local ledger instead.
+On a terminal the report has colors. Set `NO_COLOR=1` to turn them off. `--json` for scripts, `--prometheus` for scraping. While the proxy is not running, `ctxra metrics` reads the local ledger instead.
 
 ## 5. Hand off to the next agent
 

@@ -16,7 +16,7 @@ migration. Behaviour changes land in both engines, with matching tests, until th
 ```bash
 cd engine
 cargo build --release
-./target/release/ctxra --version   # 0.1.6
+./target/release/ctxra --version   # 0.1.7
 ```
 
 Requires a stable Rust toolchain (edition 2021) and a C compiler/linker for `ring`'s
@@ -98,6 +98,8 @@ engine/
     handoff.rs        handoff/v1 schema, create/validate, Markdown/JSON rendering
     handoff_store.rs  append-only handoffs.jsonl store
     idle_handoff.rs   packet and command for a session that comes back after its cache expired
+    paint.rs          colors and bars of `audit` and `metrics`
+    image_tokens.rs   size of an image in tokens, read from its header
     request_guard.rs  credential check of every request (off / warn / block) and its audit log
     secret_guard.rs   11 regex credential families, redact/restore, deep JSON masking
     proxy.rs          axum router, metered forwarding, SSE metering, Prometheus
@@ -181,6 +183,8 @@ TypeScript proxy keep working unchanged.
 - **Canonical JSON** sorts object keys recursively before hashing, so request, prefix, and
   step hashes match the TypeScript engine for the same JSON value; integral floats are
   rendered without `.0` like `JSON.stringify`.
+- **New since the port**, in this engine only: the look of `audit` and `metrics`, and images
+  counted by size in the estimate. The TypeScript version gets no new features.
 - **Day / month caps** reset at local midnight / local month start (`chrono::Local`), as
   in the TypeScript build.
 - **Secret guard** uses the `regex` crate, whose search time grows linearly with the text; the URL rule

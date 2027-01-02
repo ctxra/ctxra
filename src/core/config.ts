@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from './tokens.js';
 
-export const CTXRA_VERSION = '0.1.6';
+export const CTXRA_VERSION = '0.1.7';
 export const CONFIG_VERSION = 1;
 
 export const PRICING_NOTE =
