@@ -2,6 +2,12 @@
 
 Numbers come from [`BENCHMARKS.md`](BENCHMARKS.md) or the linked pull requests, which say how they were measured. The logs behind them are one developer's personal projects, so do not generalize the shares.
 
+## Unreleased
+
+### Fixed
+
+- Rust engine: the size estimate of a request counted images as text, by the length of their data. A session with images could look several times larger than it was and be stopped before it reached a cap. Images now count by their size in pixels, as the provider does.
+
 ## v0.1.6 (2027-01-02)
 
 ### Fixed

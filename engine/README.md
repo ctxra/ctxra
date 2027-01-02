@@ -98,6 +98,7 @@ engine/
     handoff.rs        handoff/v1 schema, create/validate, Markdown/JSON rendering
     handoff_store.rs  append-only handoffs.jsonl store
     idle_handoff.rs   packet and command for a session that comes back after its cache expired
+    image_tokens.rs   size of an image in tokens, read from its header
     request_guard.rs  credential check of every request (off / warn / block) and its audit log
     secret_guard.rs   11 regex credential families, redact/restore, deep JSON masking
     proxy.rs          axum router, metered forwarding, SSE metering, Prometheus
