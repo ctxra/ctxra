@@ -190,7 +190,7 @@ pub fn suggest_caps(caps: &Caps, logs: &LogAudit) -> Option<Caps> {
 
 /// The parts of a log row that are needed; message text is skipped while parsing.
 #[derive(Deserialize)]
-struct Row {
+pub(crate) struct Row {
     #[serde(rename = "type")]
     kind: Option<String>,
     subtype: Option<String>,
@@ -207,27 +207,59 @@ struct Message {
     usage: Option<Value>,
 }
 
-struct Logged {
-    at: i64,
+pub(crate) struct Logged {
+    pub at: i64,
     session: String,
-    model: String,
-    usage: NormalizedUsage,
+    pub model: String,
+    pub usage: NormalizedUsage,
+}
+
+/// `None` for a torn line.
+pub(crate) fn parse_row(line: &[u8]) -> Option<Row> {
+    serde_json::from_slice(line).ok()
+}
+
+impl Row {
+    /// The model response on this line, with its id.
+    pub(crate) fn response(self) -> Option<(String, Logged)> {
+        let message = self
+            .message
+            .filter(|_| self.kind.as_deref() == Some("assistant"))?;
+        let (id, model, usage) = (message.id?, message.model?, message.usage?);
+        let at = parse_iso_ms(self.timestamp.as_deref()?)?;
+        if model == "<synthetic>" || !usage.is_object() {
+            return None;
+        }
+        let logged = Logged {
+            at,
+            session: self.session_id.unwrap_or_default(),
+            model,
+            usage: normalize_usage(Some(&usage)),
+        };
+        Some((id, logged))
+    }
 }
 
 fn prompt_of(usage: &NormalizedUsage) -> u64 {
     usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens
 }
 
-fn collect_logs(dir: &Path, since: i64, found: &mut Vec<PathBuf>) {
+/// Logs that changed after `since`, with their size.
+pub(crate) fn collect_logs(dir: &Path, since: i64, found: &mut Vec<(PathBuf, u64)>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => collect_logs(&path, since, found),
             Ok(kind) if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") => {
-                let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
-                let at = modified.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let at = meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
                 if at.is_some_and(|at| at.as_millis() as i64 >= since) {
-                    found.push(path);
+                    found.push((path, meta.len()));
                 }
             }
             _ => {}
@@ -244,7 +276,7 @@ pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> L
     let since = now - AUDIT_DAYS * DAY_MS;
     let mut files = Vec::new();
     collect_logs(&config_dir.join("projects"), since, &mut files);
-    files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    files.sort_by(|(a, _), (b, _)| a.as_os_str().cmp(b.as_os_str()));
 
     let assistant = memchr::memmem::Finder::new("\"assistant\"");
     let compact = memchr::memmem::Finder::new("\"compact_boundary\"");
@@ -253,7 +285,7 @@ pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> L
     // Per log: (response, copied from another log), or None where the context was compacted.
     let mut timelines: Vec<Vec<Option<(usize, bool)>>> = Vec::new();
 
-    for file in &files {
+    for (file, _) in &files {
         let mut timeline = Vec::new();
         let mut in_this_log: HashSet<usize> = HashSet::new();
         let log = fs::read(file).unwrap_or_default();
@@ -261,27 +293,17 @@ pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> L
             if assistant.find(line).is_none() && compact.find(line).is_none() {
                 continue;
             }
-            let Ok(row) = serde_json::from_slice::<Row>(line) else {
-                continue; // a torn line
+            let Some(row) = parse_row(line) else {
+                continue;
             };
-            let kind = row.kind.as_deref();
-            if kind == Some("system") && row.subtype.as_deref() == Some("compact_boundary") {
+            if row.kind.as_deref() == Some("system")
+                && row.subtype.as_deref() == Some("compact_boundary")
+            {
                 timeline.push(None);
             }
-            let (Some("assistant"), Some(message)) = (kind, row.message) else {
+            let Some((id, response)) = row.response() else {
                 continue;
             };
-            let (Some(id), Some(model), Some(usage)) = (message.id, message.model, message.usage)
-            else {
-                continue;
-            };
-            let Some(at) = row.timestamp.as_deref().and_then(parse_iso_ms) else {
-                continue;
-            };
-            if model == "<synthetic>" || !usage.is_object() {
-                continue;
-            }
-            let usage = normalize_usage(Some(&usage));
             let known = index.get(&id).copied();
             let at_index = known.unwrap_or(responses.len());
             if in_this_log.insert(at_index) {
@@ -291,17 +313,12 @@ pub fn audit_claude_logs(config: &CtxraConfig, config_dir: &Path, now: i64) -> L
             match known {
                 None => {
                     index.insert(id, at_index);
-                    responses.push(Logged {
-                        at,
-                        session: row.session_id.unwrap_or_default(),
-                        model,
-                        usage,
-                    });
+                    responses.push(response);
                 }
                 // Later copies of a response carry the final output count.
-                Some(i) if usage.output_tokens > responses[i].usage.output_tokens => {
-                    responses[i].model = model;
-                    responses[i].usage = usage;
+                Some(i) if response.usage.output_tokens > responses[i].usage.output_tokens => {
+                    responses[i].model = response.model;
+                    responses[i].usage = response.usage;
                 }
                 Some(_) => {}
             }

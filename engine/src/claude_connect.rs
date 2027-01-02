@@ -150,7 +150,7 @@ fn without_ctxra(settings: &Settings, url: &str) -> Settings {
 }
 
 /// Replaces the file in one step and keeps its mode; a symlink (dotfiles) stays a symlink.
-fn replace_file(file: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_file(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let mut temp = target.clone().into_os_string();
     temp.push(".ctxra-tmp");
