@@ -45,7 +45,7 @@ npm install && npm run build && node benchmarks/claude-code-logs.mjs ~/.claude/p
 curl -fsSL https://raw.githubusercontent.com/ctxra/ctxra/main/scripts/install.sh | sh
 ```
 
-macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the download's checksum and installs the latest release, [`v0.1.6`](https://github.com/ctxra/ctxra/releases/tag/v0.1.6), to `~/.local/bin`. To pin a version, set `CTXRA_VERSION=0.1.6`; to build from source instead, see [other ways to install](#other-ways-to-install).
+macOS (Apple silicon, Intel) and Linux x64 (glibc 2.35+). The script checks the download's checksum and installs the latest release, [`v0.1.7`](https://github.com/ctxra/ctxra/releases/tag/v0.1.7), to `~/.local/bin`. To pin a version, set `CTXRA_VERSION=0.1.7`; to build from source instead, see [other ways to install](#other-ways-to-install).
 
 ## Run
 
